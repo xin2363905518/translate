@@ -1,7 +1,8 @@
 import logging
+import os as _os
 import sys
 
-from utils.constants import TESSERACT_DEV_PATH
+from utils.constants import _PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,18 @@ def _get_pytesseract():
                 base, "tesseract", "tesseract.exe"
             )
         else:
-            pytesseract.pytesseract.tesseract_cmd = TESSERACT_DEV_PATH
+            # 开发模式：按优先级查找 tesseract
+            # 1) TESSERACT_CMD 环境变量  2) 项目同级 tools 目录  3) 系统 PATH
+            _tesseract_cmd = _os.environ.get("TESSERACT_CMD")
+            if not _tesseract_cmd:
+                _candidate = _os.path.normpath(
+                    _os.path.join(_PROJECT_ROOT, "..", "..", "tools", "tesseract", "tesseract.exe")
+                )
+                if _os.path.isfile(_candidate):
+                    _tesseract_cmd = _candidate
+                else:
+                    _tesseract_cmd = "tesseract"
+            pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd
 
         # 预填充 tesseract 版本缓存：pytesseract 内置的 get_tesseract_version()
         # 用 subprocess.check_output 调 --version，在 PyInstaller windowed

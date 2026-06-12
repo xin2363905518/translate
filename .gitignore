@@ -17,6 +17,9 @@ archived/
 .vscode/
 .idea/
 
+# 构建调试日志
+build_debug.log
+
 # 系统文件
 Thumbs.db
 Desktop.ini

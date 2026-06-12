@@ -1,13 +1,15 @@
 import os as _os
 import sys as _sys
 
+_PROJECT_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+
 
 def resource_path(relative_path: str) -> str:
     """获取资源文件的绝对路径，兼容开发模式和 PyInstaller 打包模式。"""
     if getattr(_sys, "frozen", False):
         base = _sys._MEIPASS
     else:
-        base = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+        base = _PROJECT_ROOT
     return _os.path.join(base, relative_path)
 
 
@@ -36,8 +38,6 @@ SIMILARITY_THRESHOLD = 0.85
 CACHE_SIMILARITY_THRESHOLD = 0.95
 TRANSLATION_CACHE_SIZE = 200
 REQUEST_TIMEOUT_SEC = 5
-TESSERACT_DEV_PATH = r"D:\WorkSpace\tools\tesseract\tesseract.exe"
-
 DEFAULT_CONFIG = {
     "_version": 1,
     "general": {

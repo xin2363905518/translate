@@ -1,46 +1,93 @@
 @echo off
+set "LOGFILE=%~dp0build_debug.log"
+echo [%date% %time%] Build started > "%LOGFILE%"
+echo CWD: %CD% >> "%LOGFILE%"
+echo dp0: %~dp0 >> "%LOGFILE%"
+
 cd /d "%~dp0"
+if errorlevel 1 (
+    echo [ERROR] cd /d failed >> "%LOGFILE%"
+    pause
+    exit /b 1
+)
 
 echo ============================================
 echo  RealTimeTranslate Build Script
 echo ============================================
 echo.
 
-set "VENV=D:\WorkSpace\tools\python-venv\Scripts"
-set "TESSERACT_SRC=D:\WorkSpace\tools\tesseract"
-set "DIST_DIR=dist_pkg\RealTimeTranslate"
+if not defined PYTHON_VENV set "PYTHON_VENV=%~dp0..\..\tools\python-venv"
+set "VENV=%PYTHON_VENV%\Scripts"
+echo PYTHON_VENV=%PYTHON_VENV% >> "%LOGFILE%"
+echo VENV=%VENV% >> "%LOGFILE%"
 
-if not exist "%VENV%\python.exe" (
-    echo [ERROR] Python virtualenv not found: %VENV%
-    pause
-    exit /b 1
-)
+if not defined TESSERACT_SRC set "TESSERACT_SRC=%~dp0..\..\tools\tesseract"
+set "DIST_DIR=dist_pkg\RealTimeTranslate"
+echo TESSERACT_SRC=%TESSERACT_SRC% >> "%LOGFILE%"
+
+if not exist "%VENV%\python.exe" goto :no_venv
+goto :venv_ok
+
+:no_venv
+echo [ERROR] Python virtualenv not found: %VENV% >> "%LOGFILE%"
+echo [ERROR] Python virtualenv not found: %VENV%
+echo   Set PYTHON_VENV env var to your Python virtual environment directory.
+pause
+exit /b 1
+
+:venv_ok
+echo [OK] python.exe found >> "%LOGFILE%"
+
+if not exist "%TESSERACT_SRC%\tesseract.exe" goto :no_tesseract
+goto :tesseract_ok
+
+:no_tesseract
+echo [ERROR] Tesseract not found: %TESSERACT_SRC% >> "%LOGFILE%"
+echo [ERROR] Tesseract not found: %TESSERACT_SRC%
+echo   Set TESSERACT_SRC env var to your tesseract installation directory.
+pause
+exit /b 1
+
+:tesseract_ok
+echo [OK] tesseract.exe found >> "%LOGFILE%"
 
 echo [1/3] Cleaning old build...
-if exist build rmdir /s /q build
-if exist dist_pkg rmdir /s /q dist_pkg
+echo [1/3] Cleaning >> "%LOGFILE%"
+if exist build rmdir /s /q build >> "%LOGFILE%" 2>&1
+if exist dist_pkg rmdir /s /q dist_pkg >> "%LOGFILE%" 2>&1
 echo       Done.
 echo.
 
 echo [2/3] Building with PyInstaller (this may take 1-2 minutes)...
-call "%VENV%\python.exe" -m PyInstaller --noconfirm --distpath dist_pkg main.spec
-if %ERRORLEVEL% neq 0 (
-    echo.
-    echo [ERROR] Build failed!
-    pause
-    exit /b %ERRORLEVEL%
-)
+echo [2/3] PyInstaller >> "%LOGFILE%"
+"%VENV%\python.exe" -m PyInstaller --noconfirm --distpath dist_pkg main.spec 1>>"%LOGFILE%" 2>&1
+if not %ERRORLEVEL% equ 0 goto :build_failed
+echo [OK] PyInstaller done >> "%LOGFILE%"
+goto :build_ok
+
+:build_failed
+echo [ERROR] PyInstaller failed (exit: %ERRORLEVEL%) >> "%LOGFILE%"
+echo.
+echo [ERROR] Build failed! Check build_debug.log for details.
+pause
+exit /b 1
+
+:build_ok
 echo       Done.
 echo.
 
 echo [3/3] Copying Tesseract runtime...
-if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
-mkdir "%DIST_DIR%\tesseract"
-copy /Y "%TESSERACT_SRC%\tesseract.exe" "%DIST_DIR%\tesseract\" >nul 2>&1
-copy /Y "%TESSERACT_SRC%\*.dll" "%DIST_DIR%\tesseract\" >nul 2>&1
-mkdir "%DIST_DIR%\tesseract\tessdata"
-copy /Y "%TESSERACT_SRC%\tessdata\eng.traineddata" "%DIST_DIR%\tesseract\tessdata\" >nul 2>&1
-copy /Y "%TESSERACT_SRC%\tessdata\chi_sim.traineddata" "%DIST_DIR%\tesseract\tessdata\" >nul 2>&1
+echo [3/3] Copy Tesseract >> "%LOGFILE%"
+if not exist "%DIST_DIR%" mkdir "%DIST_DIR%" >> "%LOGFILE%" 2>&1
+mkdir "%DIST_DIR%\tesseract" >> "%LOGFILE%" 2>&1
+copy /Y "%TESSERACT_SRC%\tesseract.exe" "%DIST_DIR%\tesseract\" >> "%LOGFILE%" 2>&1
+copy /Y "%TESSERACT_SRC%\*.dll" "%DIST_DIR%\tesseract\" >> "%LOGFILE%" 2>&1
+if exist "%TESSERACT_SRC%\tessdata" (
+    mkdir "%DIST_DIR%\tesseract\tessdata" >> "%LOGFILE%" 2>&1
+    copy /Y "%TESSERACT_SRC%\tessdata\eng.traineddata" "%DIST_DIR%\tesseract\tessdata\" >> "%LOGFILE%" 2>&1
+    copy /Y "%TESSERACT_SRC%\tessdata\chi_sim.traineddata" "%DIST_DIR%\tesseract\tessdata\" >> "%LOGFILE%" 2>&1
+)
+echo [OK] Tesseract copied >> "%LOGFILE%"
 echo       Done.
 echo.
 
@@ -48,5 +95,6 @@ echo ============================================
 echo  Build complete!
 echo  Output: %CD%\%DIST_DIR%
 echo ============================================
+echo [%date% %time%] Build successful >> "%LOGFILE%"
 pause
 exit /b 0
