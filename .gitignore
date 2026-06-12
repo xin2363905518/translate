@@ -1,0 +1,22 @@
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller 构建输出
+build/
+dist_pkg/
+
+# 归档/旧文件
+archived/
+
+# Claude Code 工作区
+.claude/
+
+# IDE
+.vscode/
+.idea/
+
+# 系统文件
+Thumbs.db
+Desktop.ini
