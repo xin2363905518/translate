@@ -1,3 +1,5 @@
+import os as _os
+
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -21,7 +23,7 @@ from PySide6.QtWidgets import (
 from utils.constants import CHANNEL_DISPLAY_NAMES, resource_path
 from ui.region_selector import RegionSelector
 from utils.settings_manager import SettingsManager
-from translators.translator import channel_has_credentials
+from translators.translator import channel_has_credentials, get_plugin_channels, is_plugin_channel
 
 CORNER_RADIUS = 8
 SHADOW = 4
@@ -561,13 +563,20 @@ class MainWindow(QWidget):
 
         # row 0: 翻译渠道
         self._channel_combo = QComboBox()
-        self._channel_combo.addItem("有道翻译", "youdao")
-        self._channel_combo.addItem("百度翻译", "baidu")
-        self._channel_combo.addItem("阿里翻译", "ali")
-        self._channel_combo.addItem("腾讯翻译", "tencent")
-        self._channel_combo.addItem("小牛翻译", "niutrans")
-        idx_map = {"youdao": 0, "baidu": 1, "ali": 2, "tencent": 3, "niutrans": 4}
-        self._channel_combo.setCurrentIndex(idx_map.get(active, 0))
+        # 内置在线渠道
+        for ch_name in ("youdao", "baidu", "ali", "tencent", "niutrans"):
+            self._channel_combo.addItem(CHANNEL_DISPLAY_NAMES.get(ch_name, ch_name), ch_name)
+        # 插件渠道
+        self._plugin_channel_names: list[str] = []
+        for ch_name, plugin in get_plugin_channels().items():
+            display = plugin["info"].get("display_name", ch_name)
+            self._channel_combo.addItem(display, ch_name)
+            self._plugin_channel_names.append(ch_name)
+        # 用动态查找代替硬编码 idx_map
+        for i in range(self._channel_combo.count()):
+            if self._channel_combo.itemData(i) == active:
+                self._channel_combo.setCurrentIndex(i)
+                break
         self._channel_combo.currentIndexChanged.connect(self._on_channel_changed)
         self._channel_combo.setStyleSheet(f"""
             QComboBox {{ padding: 4px 8px; {CELL_BORDER} }}
@@ -640,7 +649,6 @@ class MainWindow(QWidget):
         grid.setColumnStretch(0, 0)
         grid.setColumnStretch(1, 1)
 
-        self._update_channel_visibility(active)
         outer.addWidget(table)
 
         # ── 自动切换 + 测试按钮（表格外）──
@@ -671,10 +679,56 @@ class MainWindow(QWidget):
         result_row.addStretch()
         outer.addLayout(result_row)
 
+        # ── 插件渠道信息（仅选中插件渠道时可见）──
+        self._plugin_info_widget = QFrame()
+        self._plugin_info_widget.setStyleSheet(
+            "QFrame { background: #f8f9fa; border: 1px solid #e0e0e0; border-radius: 4px; }"
+        )
+        pi_layout = QVBoxLayout(self._plugin_info_widget)
+        pi_layout.setContentsMargins(10, 8, 10, 8)
+        pi_layout.setSpacing(6)
+
+        self._plugin_model_status = QLabel("模型状态：检查中...")
+        self._plugin_model_status.setStyleSheet("color: #333; font-size: 12px; border: none; background: transparent;")
+        pi_layout.addWidget(self._plugin_model_status)
+
+        pi_btn_row = QHBoxLayout()
+        pi_btn_row.setSpacing(8)
+        self._plugin_download_btn = QPushButton("下载模型")
+        self._plugin_download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._plugin_download_btn.setStyleSheet(f"""
+            QPushButton {{ background: white; border: 1px solid {COLOR_BTN_BORDER};
+                border-radius: 4px; color: {COLOR_ACCENT}; font-size: 12px; padding: 4px 12px; }}
+            QPushButton:hover {{ background: #f0f7ff; }}
+        """)
+        self._plugin_download_btn.clicked.connect(self._on_download_model)
+        pi_btn_row.addWidget(self._plugin_download_btn)
+
+        self._plugin_verify_btn = QPushButton("检查模型")
+        self._plugin_verify_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._plugin_verify_btn.setStyleSheet(f"""
+            QPushButton {{ background: white; border: 1px solid {COLOR_BTN_BORDER};
+                border-radius: 4px; color: #333; font-size: 12px; padding: 4px 12px; }}
+            QPushButton:hover {{ background: #f0f7ff; }}
+        """)
+        self._plugin_verify_btn.clicked.connect(self._on_verify_plugin_model)
+        pi_btn_row.addWidget(self._plugin_verify_btn)
+        pi_btn_row.addStretch()
+        pi_layout.addLayout(pi_btn_row)
+
+        self._plugin_info_widget.hide()
+        outer.addWidget(self._plugin_info_widget)
+
+        # 在所有控件创建完成后，根据当前渠道设置显隐
+        self._update_channel_visibility(active)
+
         outer.addStretch()
         return tab
 
     def _update_channel_visibility(self, channel: str) -> None:
+        is_plugin = is_plugin_channel(channel)
+
+        # 在线渠道控件
         self._yd_key_lbl.setVisible(channel == "youdao")
         self._youdao_app_key.setVisible(channel == "youdao")
         self._yd_secret_lbl.setVisible(channel == "youdao")
@@ -697,6 +751,11 @@ class MainWindow(QWidget):
 
         self._niu_key_lbl.setVisible(channel == "niutrans")
         self._niu_api_key.setVisible(channel == "niutrans")
+
+        # 插件渠道控件
+        self._plugin_info_widget.setVisible(is_plugin)
+        if is_plugin:
+            self._refresh_plugin_model_status()
 
     def _create_ocr_tab(self) -> QWidget:
         tab = QWidget()
@@ -1038,8 +1097,10 @@ class MainWindow(QWidget):
         self._set_window_size(SETTINGS_W, SETTINGS_H)
         # 同步渠道下拉菜单（可能已通过主界面 🔄 切换过）
         active = self._settings.get("translation.active_channel", "youdao") if self._settings else "youdao"
-        idx_map = {"youdao": 0, "baidu": 1, "ali": 2, "tencent": 3, "niutrans": 4}
-        self._channel_combo.setCurrentIndex(idx_map.get(active, 0))
+        for i in range(self._channel_combo.count()):
+            if self._channel_combo.itemData(i) == active:
+                self._channel_combo.setCurrentIndex(i)
+                break
 
     def reset_preview_button(self) -> None:
         if self._preview_active:
@@ -1117,6 +1178,17 @@ class MainWindow(QWidget):
                 action.setEnabled(False)
             else:
                 action = menu.addAction(f"   {label}")
+                action.triggered.connect(lambda checked, cn=ch_name: self._on_switch_channel(cn))
+
+        # 插件渠道（始终显示，不检查 API 凭证）
+        for ch_name, plugin in get_plugin_channels().items():
+            display = plugin["info"].get("display_name", ch_name)
+            is_current = (ch_name == self._channel_active)
+            if is_current:
+                action = menu.addAction(self._make_icon("✓", "#27ae60"), f" {display}")
+                action.setEnabled(False)
+            else:
+                action = menu.addAction(f"   {display}")
                 action.triggered.connect(lambda checked, cn=ch_name: self._on_switch_channel(cn))
 
         btn = self._channel_switch_btn
@@ -1207,11 +1279,85 @@ class MainWindow(QWidget):
         self._update_channel_visibility(channel)
         self._test_result_label.clear()
 
+    def _on_download_model(self) -> None:
+        """打开下载脚本路径 / 复制下载命令到剪贴板。"""
+        import subprocess
+        try:
+            script_dir = resource_path("plugins/local_translator")
+            script_path = _os.path.join(script_dir, "download_model.py")
+            if _os.path.isfile(script_path):
+                subprocess.Popen(
+                    ["python", script_path],
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
+                self._test_result_label.setStyleSheet("color: #27ae60; font-size: 11px;")
+                self._test_result_label.setText("正在下载模型，请查看新打开的控制台窗口...")
+            else:
+                raise FileNotFoundError(script_path)
+        except Exception as e:
+            from PySide6.QtWidgets import QApplication, QMessageBox
+            cmd = "python plugins/local_translator/download_model.py"
+            QApplication.clipboard().setText(cmd)
+            QMessageBox.information(
+                self,
+                "下载模型",
+                f"请手动在项目目录中运行以下命令:\n\n  {cmd}\n\n"
+                f"（命令已复制到剪贴板）\n\n"
+                f"错误: {e}",
+            )
+
+    def _on_verify_plugin_model(self) -> None:
+        """检查插件模型是否就绪。"""
+        self._refresh_plugin_model_status()
+
+    def _refresh_plugin_model_status(self) -> None:
+        """刷新插件模型状态标签。"""
+        channel = self._channel_combo.currentData()
+        if not is_plugin_channel(channel):
+            return
+
+        try:
+            from translators.translator import create_translator
+            translator = create_translator(channel, {})
+            if translator.validate_credentials():
+                self._plugin_model_status.setText("模型状态：✓ 已就绪")
+                self._plugin_model_status.setStyleSheet(
+                    "color: #27ae60; font-size: 12px; border: none; background: transparent;"
+                )
+            else:
+                self._plugin_model_status.setText("模型状态：✗ 未下载")
+                self._plugin_model_status.setStyleSheet(
+                    "color: #e74c3c; font-size: 12px; border: none; background: transparent;"
+                )
+        except Exception as e:
+            self._plugin_model_status.setText(f"模型状态：检查失败 ({e})")
+            self._plugin_model_status.setStyleSheet(
+                "color: #e74c3c; font-size: 12px; border: none; background: transparent;"
+            )
+
     def _collect_settings(self) -> dict:
-        return {
-            "translation.active_channel": self._channel_combo.currentData(),
+        active_channel = self._channel_combo.currentData()
+        is_plugin = is_plugin_channel(active_channel)
+
+        settings: dict = {
+            "translation.active_channel": active_channel,
             "translation.auto_switch_channel": self._auto_switch_cb.isChecked(),
-            "translation.channels": {
+            "general.ocr_interval_ms": self._ocr_interval.value(),
+            "general.ocr_languages": self._collect_languages(),
+            "general.ocr_preprocessing": self._ocr_preprocessing.isChecked(),
+            "result_window.font_size": self._font_size.value(),
+            "result_window.bg_color": self._bg_color,
+            "result_window.fg_color": self._fg_color,
+            "result_window.opacity": self._opacity,
+            "result_window.show_source_text": self._show_source.isChecked(),
+            "hotkeys.enabled": self._hotkey_enabled_cb.isChecked(),
+            "hotkeys.select_region": self._select_region_key.key_combo(),
+            "hotkeys.start_stop": self._start_stop_key.key_combo(),
+        }
+
+        # 插件渠道：不收集 API 凭证（插件不需要持久化到 config.json）
+        if not is_plugin:
+            settings["translation.channels"] = {
                 "youdao": {
                     "app_key": self._youdao_app_key.text(),
                     "app_secret": self._youdao_app_secret.text(),
@@ -1236,19 +1382,9 @@ class MainWindow(QWidget):
                     "api_key": self._niu_api_key.text(),
                     "enabled": True,
                 },
-            },
-            "general.ocr_interval_ms": self._ocr_interval.value(),
-            "general.ocr_languages": self._collect_languages(),
-            "general.ocr_preprocessing": self._ocr_preprocessing.isChecked(),
-            "result_window.font_size": self._font_size.value(),
-            "result_window.bg_color": self._bg_color,
-            "result_window.fg_color": self._fg_color,
-            "result_window.opacity": self._opacity,
-            "result_window.show_source_text": self._show_source.isChecked(),
-            "hotkeys.enabled": self._hotkey_enabled_cb.isChecked(),
-            "hotkeys.select_region": self._select_region_key.key_combo(),
-            "hotkeys.start_stop": self._start_stop_key.key_combo(),
-        }
+            }
+
+        return settings
 
     def _collect_languages(self) -> list[str]:
         langs = []
@@ -1266,6 +1402,25 @@ class MainWindow(QWidget):
 
     def _on_test_connection(self) -> None:
         channel = self._channel_combo.currentData()
+
+        # 插件渠道：检查模型是否可用
+        if is_plugin_channel(channel):
+            try:
+                from translators.translator import create_translator
+                translator = create_translator(channel, {})
+                if translator.validate_credentials():
+                    self._test_result_label.setStyleSheet("color: #27ae60; font-size: 11px;")
+                    self._test_result_label.setText("✓ 模型已就绪")
+                    self.channel_verified.emit(channel)
+                else:
+                    self._test_result_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
+                    self._test_result_label.setText("✗ 模型未下载，请点击「下载模型」按钮")
+            except Exception as e:
+                self._test_result_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
+                self._test_result_label.setText(f"模型检查失败: {e}")
+            return
+
+        # 在线渠道：检查 API 凭证
         missing_msg: dict[str, tuple[list[str], str]] = {
             "youdao": ([self._youdao_app_key.text(), self._youdao_app_secret.text()],
                         "App Key 和 Secret 不能为空"),

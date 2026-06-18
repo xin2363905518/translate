@@ -20,6 +20,9 @@ archived/
 # 构建调试日志
 build_debug.log
 
+# 插件模型文件（体积过大，通过独立 zip 分发）
+plugins/*/model/
+
 # 系统文件
 Thumbs.db
 Desktop.ini

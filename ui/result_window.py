@@ -1,24 +1,34 @@
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
-    QScrollArea,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-EDGE_MARGIN = 5
-CORNER_RADIUS = 8
+from ui.result_entry import ResultEntry
+from utils.constants import (
+    EDGE_MARGIN,
+    ENTRY_SPACING,
+    MAX_VISIBLE_ENTRIES,
+    MAX_WINDOW_HEIGHT,
+    MIN_ENTRY_HEIGHT,
+)
 
 
 class ResultWindow(QWidget):
-    stop_requested = Signal()  # 关闭按钮 → 停止翻译
+    """翻译结果悬浮窗 — 底部堆叠式 Toast。
+
+    窗口本身完全透明，每个翻译条目是独立的圆角气泡，
+    新条目从底部推入，旧条目依次上移。
+    """
+
+    stop_requested = Signal()
+    resized_by_user = Signal(int, int)  # width, height — 用户拖动边框缩放后发射
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -28,8 +38,8 @@ class ResultWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMinimumSize(200, 80)
-        self.resize(400, 220)
+        self.setMinimumSize(180, 60)
+        self.resize(360, 200)
 
         self._drag_start: QPoint | None = None
         self._resize_edge: str | None = None
@@ -38,161 +48,129 @@ class ResultWindow(QWidget):
         self._fg_color = "#1a1a1a"
         self._font_size = 16
         self._opacity = 0.85
+        self._show_source_text = False
+        self._max_visible_entries = MAX_VISIBLE_ENTRIES
 
-        # 右上角浮动按钮
-        self._pin_btn = QPushButton("📌")
-        self._pin_btn.setFixedSize(24, 24)
+        # ── 右上角浮动按钮 ──
+        self._pin_btn = QPushButton("\U0001f4cc")
+        self._pin_btn.setFixedSize(22, 22)
         self._pin_btn.setFlat(True)
         self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pin_btn.setToolTip("置顶")
         self._pin_btn.clicked.connect(self._on_pin_toggled)
-        self._pin_btn.setStyleSheet("""
-            QPushButton { border: none; background: rgba(0,0,0,0.05); color: #666; font-size: 12px; border-radius: 4px; }
-            QPushButton:hover { background: rgba(0,0,0,0.12); }
-        """)
 
         self._close_btn = QPushButton("✕")
-        self._close_btn.setFixedSize(24, 24)
+        self._close_btn.setFixedSize(22, 22)
         self._close_btn.setFlat(True)
         self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_btn.setToolTip("停止翻译")
         self._close_btn.clicked.connect(self.stop_requested.emit)
-        self._close_btn.setStyleSheet("""
-            QPushButton { border: none; background: rgba(0,0,0,0.05); color: #666; font-size: 14px; border-radius: 4px; }
-            QPushButton:hover { background: #e74c3c; color: white; }
-        """)
 
-        # 通知标签
+        # ── 通知标签 ──
         self._notify_label = QLabel()
-        self._notify_label.setStyleSheet("color: #e67e22; font-size: 12px; padding: 2px 6px; background: transparent;")
+        self._notify_label.setStyleSheet(
+            "color: #e67e22; font-size: 12px; padding: 2px 6px; background: transparent;"
+        )
         self._notify_label.hide()
         self._notify_timer = QTimer(self)
         self._notify_timer.setSingleShot(True)
         self._notify_timer.timeout.connect(self._notify_label.hide)
 
-        # 按钮栏
+        # ── 按钮栏（浮动在顶部） ──
         btn_bar = QHBoxLayout()
-        btn_bar.setContentsMargins(0, 4, 4, 0)
+        btn_bar.setContentsMargins(0, 0, 2, 0)
         btn_bar.setSpacing(2)
         btn_bar.addWidget(self._notify_label)
         btn_bar.addStretch()
         btn_bar.addWidget(self._pin_btn)
         btn_bar.addWidget(self._close_btn)
 
-        # 内容区
-        self._ocr_label = QLabel()
-        self._ocr_label.setWordWrap(True)
-        self._ocr_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._ocr_label.hide()
+        # ── 条目容器：顶部 stretch 将条目推到底部 ──
+        self._entries_widget = QWidget()
+        self._entries_widget.setStyleSheet("background: transparent;")
+        self._entries_layout = QVBoxLayout(self._entries_widget)
+        self._entries_layout.setContentsMargins(0, 0, 0, 0)
+        self._entries_layout.setSpacing(ENTRY_SPACING)
+        # 顶部 stretch：把条目推到底部堆叠
+        self._entries_layout.addStretch()
 
-        self._divider = QFrame()
-        self._divider.setFrameShape(QFrame.Shape.HLine)
-        self._divider.hide()
-
-        self._translation_label = QLabel("等待翻译...")
-        self._translation_label.setWordWrap(True)
-        self._translation_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._translation_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
-        )
-
-        self._content_widget = QWidget()
-        self._content_widget.setStyleSheet("background: transparent;")
-        content_layout = QVBoxLayout(self._content_widget)
-        content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(4)
-        content_layout.addWidget(self._ocr_label)
-        content_layout.addWidget(self._divider)
-        content_layout.addWidget(self._translation_label)
-        # 底部弹簧：内容少时不会撑满滚动区
-        content_layout.addStretch()
-
-        self._scroll_area = QScrollArea()
-        self._scroll_area.setWidget(self._content_widget)
-        self._scroll_area.setWidgetResizable(True)
-        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._scroll_area.setStyleSheet("""
-            QScrollArea { background: transparent; border: none; }
-            QScrollBar:vertical {
-                background: rgba(0,0,0,0.05); width: 6px; border-radius: 3px;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(0,0,0,0.25); border-radius: 3px; min-height: 30px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-        """)
-
+        # ── 主布局 ──
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 10)
-        layout.setSpacing(0)
+        layout.setContentsMargins(6, 2, 6, 4)
+        layout.setSpacing(4)
         layout.addLayout(btn_bar)
-        layout.addWidget(self._scroll_area)
+        layout.addWidget(self._entries_widget)
+
+        self._entries: list[ResultEntry] = []
 
         self.setMouseTracking(True)
-        self._refresh_style()
+        self._entries_widget.installEventFilter(self)
+        self._apply_button_styles()
 
-    def _refresh_style(self) -> None:
-        self._translation_label.setFont(QFont("Microsoft YaHei", self._font_size))
-        self._translation_label.setStyleSheet(
-            f"color: {self._fg_color}; font-size: {self._font_size}px; padding: 4px 8px; background: transparent;"
+    # ─── 条目管理 ─────────────────────────────
+
+    def add_entry(
+        self,
+        seq_id: int,
+        source_text: str,
+        translated: str | None = None,
+    ) -> None:
+        """添加新的翻译条目（Toast 气泡），从底部推入。"""
+        entry = ResultEntry(
+            seq_id=seq_id,
+            source_text=source_text,
+            fg_color=self._fg_color,
+            bg_color=self._bg_color,
+            opacity=self._opacity,
+            font_size=self._font_size,
+            show_source=self._show_source_text,
         )
-        self._ocr_label.setStyleSheet(
-            f"color: {self._fg_color}; font-size: 13px; padding: 4px 8px; background: transparent; opacity: 0.6;"
+        if translated is not None:
+            entry.set_translation(translated)
+
+        # 插入到 stretch 之前（底部）
+        self._entries_layout.insertWidget(
+            self._entries_layout.count() - 1, entry
         )
-        self._divider.setStyleSheet(f"color: {self._fg_color}; opacity: 0.3;")
-        self._pin_btn.setStyleSheet(f"""
-            QPushButton {{ border: none; background: rgba(0,0,0,0.05); color: {self._fg_color}; font-size: 12px; border-radius: 4px; opacity: 0.7; }}
-            QPushButton:hover {{ background: rgba(0,0,0,0.12); opacity: 1; }}
-        """)
-        self._close_btn.setStyleSheet(f"""
-            QPushButton {{ border: none; background: rgba(0,0,0,0.05); color: {self._fg_color}; font-size: 14px; border-radius: 4px; opacity: 0.7; }}
-            QPushButton:hover {{ background: #e74c3c; color: white; opacity: 1; }}
-        """)
+        self._entries.append(entry)
 
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bg = QColor(self._bg_color)
-        bg.setAlphaF(self._opacity)
-        border_color = QColor(self._bg_color)
-        border_color.setAlpha(255)
-        painter.setPen(QPen(border_color, 1))
-        painter.setBrush(bg)
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
-                            CORNER_RADIUS, CORNER_RADIUS)
-        painter.drawPath(path)
+        # 超出限制：移除最老的（顶部）
+        while len(self._entries) > self._max_visible_entries:
+            old = self._entries.pop(0)
+            old.deleteLater()
 
-    # ─── 内容更新 ─────────────────────────────
+        self._adjust_height()
+
+    def update_entry_translation(self, seq_id: int, text: str) -> None:
+        """更新指定序号的条目译文。一个 seq_id 可能对应多个展示条目。"""
+        for entry in self._entries:
+            if entry.seq_id == seq_id:
+                entry.set_translation(text)
+
+    def clear_entries(self) -> None:
+        """清空所有条目。"""
+        for entry in self._entries:
+            entry.deleteLater()
+        self._entries.clear()
 
     def update_content(self, ocr_text: str, translation: str) -> None:
-        if ocr_text:
-            self._ocr_label.setText(f"原文: {ocr_text}")
-        self._translation_label.setText(translation)
-
-    def update_ocr_text(self, text: str) -> None:
-        self._ocr_label.setText(f"原文: {text}")
-
-    def update_translation(self, text: str) -> None:
-        self._translation_label.setText(text)
-
-    # ─── 分块显示 ─────────────────────────────
-
-    def show_ocr_blocks(self, blocks: list[dict]) -> None:
-        """多文本块分行显示原文，按 Y 坐标从上到下排列。"""
-        lines = [b["text"] for b in blocks]
-        self._ocr_label.setText("原文:\n  • " + "\n  • ".join(lines))
-
-    def update_translation_blocks(self, blocks: list[dict]) -> None:
-        """多文本块分行显示译文，位置与原文一一对应。"""
-        lines = [b.get("translated", "[...]") for b in blocks]
-        self._translation_label.setText("译文:\n  • " + "\n  • ".join(lines))
-
-    def set_show_source(self, visible: bool) -> None:
-        self._ocr_label.setVisible(visible)
-        self._divider.setVisible(visible)
+        """预览模式：清空并显示一条静态条目。兼容旧接口。"""
+        self.clear_entries()
+        entry = ResultEntry(
+            seq_id=0,
+            source_text=ocr_text,
+            fg_color=self._fg_color,
+            bg_color=self._bg_color,
+            opacity=self._opacity,
+            font_size=self._font_size,
+            show_source=self._show_source_text,
+        )
+        entry.set_translation(translation)
+        self._entries_layout.insertWidget(
+            self._entries_layout.count() - 1, entry
+        )
+        self._entries.append(entry)
+        self._adjust_height()
 
     def show_notification(self, text: str, duration_ms: int = 5000) -> None:
         """在标题栏显示临时通知，自动消失。"""
@@ -201,6 +179,34 @@ class ResultWindow(QWidget):
         self._notify_timer.start(duration_ms)
 
     # ─── 外观设置 ─────────────────────────────
+
+    def set_max_visible_entries(self, n: int) -> None:
+        self._max_visible_entries = max(1, n)
+        while len(self._entries) > self._max_visible_entries:
+            old = self._entries.pop(0)
+            old.deleteLater()
+        self._adjust_height()
+
+    def set_show_source(self, visible: bool) -> None:
+        self._show_source_text = visible
+        for entry in self._entries:
+            entry.set_show_source(visible)
+
+    def set_font_size(self, size: int) -> None:
+        self._font_size = size
+        for entry in self._entries:
+            entry.set_font_size(size)
+
+    def set_colors(self, fg: str, bg: str) -> None:
+        self._fg_color = fg
+        self._bg_color = bg
+        for entry in self._entries:
+            entry.set_colors(fg, bg, self._opacity)
+
+    def set_opacity(self, opacity: float) -> None:
+        self._opacity = opacity
+        for entry in self._entries:
+            entry.set_colors(self._fg_color, self._bg_color, opacity)
 
     def apply_settings(self, settings: dict) -> None:
         if settings.get("bg_color"):
@@ -211,8 +217,13 @@ class ResultWindow(QWidget):
             self._font_size = settings["font_size"]
         if settings.get("opacity") is not None:
             self._opacity = settings["opacity"]
-        self._refresh_style()
-        self.set_show_source(settings.get("show_source_text", False))
+        if "show_source_text" in settings:
+            self._show_source_text = settings["show_source_text"]
+        self.set_show_source(self._show_source_text)
+        self._apply_button_styles()
+        # 更新已有条目
+        for entry in self._entries:
+            entry.set_colors(self._fg_color, self._bg_color, self._opacity)
         if settings.get("x") is not None:
             self.move(settings["x"], settings["y"])
         if settings.get("width"):
@@ -228,11 +239,74 @@ class ResultWindow(QWidget):
             "opacity": self._opacity,
         }
 
+    # ─── 内部方法 ─────────────────────────────
+
+    def _adjust_height(self) -> None:
+        """根据条目数自动调整窗口高度，底边固定向上延伸。"""
+        if not self._entries:
+            return
+
+        entry_heights = sum(e.sizeHint().height() for e in self._entries)
+        spacing_total = ENTRY_SPACING * (len(self._entries) - 1) if len(self._entries) > 1 else 0
+        # 条目总高 + 按钮栏(~26px) + 布局边距
+        total = entry_heights + spacing_total + 30
+
+        # 至少能显示一个条目
+        total = max(MIN_ENTRY_HEIGHT + 30, total)
+        total = min(total, MAX_WINDOW_HEIGHT)
+
+        old_bottom = self.geometry().bottom()
+        self.resize(self.width(), total)
+        # 底边固定不动
+        self.move(self.x(), old_bottom - total)
+
+    def eventFilter(self, obj, event) -> bool:
+        """将 _entries_widget 空白区域的鼠标事件转发给 ResultWindow。
+
+        当事件落在 ResultEntry 子控件上时放行（由 ResultEntry 自行转发），
+        落在 stretch 空白区域时转发给 ResultWindow 以支持拖拽和缩放。
+        """
+        if obj is self._entries_widget:
+            etype = event.type()
+            if etype in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+                         QEvent.Type.MouseButtonRelease):
+                pos = event.position().toPoint()
+                child = obj.childAt(pos)
+                if child:
+                    # 点击在条目上 → 放行，让 ResultEntry 自行转发
+                    return False
+                # 空白区域 → 将坐标映射到 ResultWindow 再转发
+                local = self.mapFromGlobal(event.globalPosition().toPoint())
+                mapped = QMouseEvent(
+                    etype, local, event.globalPosition(),
+                    event.button(), event.buttons(), event.modifiers(),
+                )
+                if etype == QEvent.Type.MouseButtonPress:
+                    self.mousePressEvent(mapped)
+                elif etype == QEvent.Type.MouseMove:
+                    self.mouseMoveEvent(mapped)
+                elif etype == QEvent.Type.MouseButtonRelease:
+                    self.mouseReleaseEvent(mapped)
+                return True
+        return super().eventFilter(obj, event)
+
+    def _apply_button_styles(self) -> None:
+        btn_style = f"""
+            QPushButton {{ border: none; background: rgba(0,0,0,0.08); color: {self._fg_color};
+                           font-size: 11px; border-radius: 4px; }}
+            QPushButton:hover {{ background: rgba(0,0,0,0.18); }}
+        """
+        self._pin_btn.setStyleSheet(btn_style)
+        self._close_btn.setStyleSheet(btn_style.replace(
+            "QPushButton:hover { background: rgba(0,0,0,0.18); }",
+            "QPushButton:hover { background: #e74c3c; color: white; }"
+        ))
+
     # ─── 置顶切换 ─────────────────────────────
 
     def _on_pin_toggled(self) -> None:
         self._pinned = not self._pinned
-        self._pin_btn.setText("📌" if self._pinned else "📍")
+        self._pin_btn.setText("\U0001f4cc" if self._pinned else "\U0001f4cd")
         flags = self.windowFlags()
         if self._pinned:
             flags |= Qt.WindowType.WindowStaysOnTopHint
@@ -257,8 +331,6 @@ class ResultWindow(QWidget):
         return "_".join(edges) if edges else None
 
     def _edge_cursor(self, edge: str | None) -> Qt.CursorShape:
-        if edge is None:
-            return Qt.CursorShape.ArrowCursor
         cursors = {
             "left": Qt.CursorShape.SizeHorCursor,
             "right": Qt.CursorShape.SizeHorCursor,
@@ -269,7 +341,7 @@ class ResultWindow(QWidget):
             "top_right": Qt.CursorShape.SizeBDiagCursor,
             "bottom_left": Qt.CursorShape.SizeBDiagCursor,
         }
-        return cursors.get(edge, Qt.CursorShape.ArrowCursor)
+        return cursors.get(edge or "", Qt.CursorShape.ArrowCursor)
 
     def _is_on_button(self, pos: QPoint) -> bool:
         return (self._pin_btn.geometry().contains(pos) or
@@ -296,19 +368,19 @@ class ResultWindow(QWidget):
             delta = event.globalPosition().toPoint() - self._drag_start
             geo = self.geometry()
             if "right" in self._resize_edge:
-                geo.setWidth(max(200, geo.width() + delta.x()))
+                geo.setWidth(max(180, geo.width() + delta.x()))
             if "bottom" in self._resize_edge:
-                geo.setHeight(max(80, geo.height() + delta.y()))
+                geo.setHeight(max(60, geo.height() + delta.y()))
             if "left" in self._resize_edge:
                 new_x = geo.x() + delta.x()
                 new_w = geo.width() - delta.x()
-                if new_w >= 200:
+                if new_w >= 180:
                     geo.setX(new_x)
                     geo.setWidth(new_w)
             if "top" in self._resize_edge:
                 new_y = geo.y() + delta.y()
                 new_h = geo.height() - delta.y()
-                if new_h >= 80:
+                if new_h >= 60:
                     geo.setY(new_y)
                     geo.setHeight(new_h)
             self.setGeometry(geo)
@@ -319,15 +391,17 @@ class ResultWindow(QWidget):
             self._drag_start = event.globalPosition().toPoint()
         else:
             if not self._is_on_button(pos):
-                edge = self._detect_edge(pos)
-                self.setCursor(self._edge_cursor(edge))
+                self.setCursor(self._edge_cursor(self._detect_edge(pos)))
             else:
                 self.setCursor(Qt.CursorShape.ArrowCursor)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
+        was_resizing = self._resize_edge is not None
         self._resize_edge = None
         self._drag_start = None
+        if was_resizing:
+            self.resized_by_user.emit(self.width(), self.height())
         super().mouseReleaseEvent(event)
 
     # ─── 右键菜单 ─────────────────────────────
@@ -349,7 +423,8 @@ class ResultWindow(QWidget):
 
     def _change_font(self, delta: int) -> None:
         self._font_size = max(8, self._font_size + delta)
-        self._refresh_style()
+        for entry in self._entries:
+            entry.set_font_size(self._font_size)
 
     def _on_reset_position(self) -> None:
         screen = QApplication.primaryScreen()

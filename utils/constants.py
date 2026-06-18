@@ -22,7 +22,21 @@ BACKUP_FILE_NAME = "config.json.bak"
 CHANNEL_DISPLAY_NAMES = {
     "youdao": "有道翻译", "baidu": "百度翻译", "ali": "阿里翻译",
     "tencent": "腾讯翻译", "niutrans": "小牛翻译",
+    "local": "本地翻译 (NLLB)",
 }
+
+# 插件目录（frozen 模式下 exe 旁边，开发模式下项目根内）
+if getattr(_sys, "frozen", False):
+    _EXE_DIR = _os.path.dirname(_sys.executable)
+    PLUGINS_DIR = _os.path.join(_EXE_DIR, "plugins")
+else:
+    PLUGINS_DIR = _os.path.join(_PROJECT_ROOT, "plugins")
+
+# 本地翻译模型默认路径
+_LOCAL_MODEL_REL = _os.path.normpath(
+    _os.path.join(_PROJECT_ROOT, "..", "..", "tools", "ctranslate2-models", "nllb-200-distilled-600M-int8")
+)
+DEFAULT_LOCAL_MODEL_DIR = _LOCAL_MODEL_REL if _os.path.isabs(_LOCAL_MODEL_REL) else _os.path.abspath(_LOCAL_MODEL_REL)
 
 DEFAULT_OCR_INTERVAL_MS = 1000
 DEFAULT_FONT_SIZE = 16
@@ -38,6 +52,15 @@ SIMILARITY_THRESHOLD = 0.85
 CACHE_SIMILARITY_THRESHOLD = 0.95
 TRANSLATION_CACHE_SIZE = 200
 REQUEST_TIMEOUT_SEC = 5
+# 结果窗口通知队列
+MAX_VISIBLE_ENTRIES = 5       # 结果窗口最多展示的条目数
+SLOT_BUFFER = 5               # 槽额外缓冲容量
+MAX_PENDING_SLOT = MAX_VISIBLE_ENTRIES + SLOT_BUFFER  # 槽最大容量
+MIN_ENTRY_HEIGHT = 48         # 每个结果条目最小高度(px)
+MAX_WINDOW_HEIGHT = 600       # 结果窗口最大高度(px)，超出显示滚动条
+ENTRY_SPACING = 6             # Toast 气泡间距
+EDGE_MARGIN = 8               # 窗口边缘拖拽缩放检测距离（高 DPI 下需要稍大）
+CORNER_RADIUS = 8             # 窗口圆角半径
 DEFAULT_CONFIG = {
     "_version": 1,
     "general": {

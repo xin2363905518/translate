@@ -1,32 +1,48 @@
+from __future__ import annotations
+
 import logging
 import warnings
+from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QRect, QTimer
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from core.capture import ScreenCapture
+from core.ocr_engine import OcrEngine
+from core.pipeline_worker import PipelineWorker
+from translators.translation_cache import TranslationCache
+from translators.translation_worker import TranslationWorker
+from translators.translator import channel_has_credentials, create_translator, is_plugin_channel
+from ui.main_window import MainWindow
+from ui.region_overlay import RegionOverlay
+from ui.result_window import ResultWindow
 from utils.constants import (
     CHANNEL_DISPLAY_NAMES,
     CHANNEL_FAIL_THRESHOLD,
     MAX_CAPTURE_INTERVAL_MS,
+    MAX_PENDING_SLOT,
     MIN_CAPTURE_INTERVAL_MS,
-    resource_path,
     SIMILARITY_THRESHOLD,
+    resource_path,
 )
 from utils.hotkey_manager import HotkeyManager
-from ui.main_window import MainWindow
-from core.ocr_engine import OcrEngine
-from core.pipeline_worker import PipelineWorker
-from ui.region_overlay import RegionOverlay
-from ui.result_window import ResultWindow
 from utils.settings_manager import SettingsManager
 from utils.text_utils import is_empty_or_noise, levenshtein_similarity
-from translators.translation_cache import TranslationCache
-from translators.translation_worker import TranslationWorker
-from translators.translator import channel_has_credentials, create_translator
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SlotEntry:
+    """OCR 采集槽中的一条记录。
+
+    展示条目可以引用同一个 seq_id（重复 OCR 结果只翻译一次，展示多次）。
+    """
+    seq_id: int
+    text: str
+    translated: str | None = None
+    status: str = "pending"  # pending → translating → done
 
 
 class AppController(QObject):
@@ -39,6 +55,7 @@ class AppController(QObject):
         self._main_window.set_result_window(self._result_window)
         self._result_window.stop_requested.connect(self._stop_pipeline)
         self._result_window.stop_requested.connect(self._main_window.reset_preview_button)
+        self._result_window.resized_by_user.connect(self._on_result_window_resized)
         self._region_overlay = RegionOverlay()
         self._capture = ScreenCapture()
         self._ocr_engine = OcrEngine(
@@ -56,15 +73,20 @@ class AppController(QObject):
 
         self._selected_region: QRect | None = None
         self._is_running = False
-        self._last_ocr_text = ""
         self._consecutive_errors = 0
         self._current_worker: TranslationWorker | None = None
         self._pipeline_worker: PipelineWorker | None = None
-        self._failed_channels: set[str] = set()   # 本轮翻译已尝试（_start_pipeline 重置）
-        self._channel_failed: set[str] = set()    # 会话级 API 失败（仅测试成功时清除）
+        self._failed_channels: set[str] = set()
+        self._channel_failed: set[str] = set()
         self._channel_error_count = 0
 
-        # 全局快捷键
+        # ── 生产者-消费者槽 ──
+        self._pending_slot: list[SlotEntry] = []
+        self._slot_seq = 0
+        self._consuming = False  # True 表示正在翻译中，防止并发
+        self._last_blocks: list[str] = []  # 上次多块 OCR 的文本列表
+
+        # ── 全局快捷键 ──
         self._hotkey_manager = HotkeyManager(self)
         self._hotkey_manager.select_region_triggered.connect(self._on_hotkey_select_region)
         self._hotkey_manager.start_stop_triggered.connect(self._on_hotkey_start_stop)
@@ -73,6 +95,8 @@ class AppController(QObject):
         self._connect_signals()
         self._apply_result_window_settings()
         self._init_hotkeys()
+
+    # ─── 托盘 ─────────────────────────────────
 
     def _setup_tray(self) -> None:
         self._tray_icon = QSystemTrayIcon(self)
@@ -140,6 +164,8 @@ class AppController(QObject):
         self._settings.save()
         self._main_window.show()
 
+    # ─── 流水线启停 ────────────────────────────
+
     def _start_pipeline(self) -> None:
         if self._selected_region is None:
             QMessageBox.warning(self._main_window, "提示", "请先选择屏幕区域")
@@ -147,23 +173,42 @@ class AppController(QObject):
             return
 
         channel = self._settings.get("translation.active_channel", "youdao")
-        channels = self._settings.config.get("translation", {}).get("channels", {})
-        channel_config = channels.get(channel, {})
-        if not channel_has_credentials(channel_config):
-            QMessageBox.warning(
-                self._main_window,
-                "未配置翻译服务",
-                f"当前翻译渠道「{channel}」未配置 API 密钥。\n\n请点击「设置」按钮进行配置。",
-            )
-            self._main_window.set_running(False)
-            return
+
+        if is_plugin_channel(channel):
+            # 插件渠道：检查模型是否可用
+            if not self._translator.validate_credentials():
+                QMessageBox.warning(
+                    self._main_window,
+                    "模型未就绪",
+                    f"本地翻译模型未下载。\n\n"
+                    f"请运行下载脚本:\n"
+                    f"  python plugins/local_translator/download_model.py\n\n"
+                    f"或点击「设置」→ 翻译 → 选择本地渠道 → 下载模型。",
+                )
+                self._main_window.set_running(False)
+                return
+        else:
+            channels = self._settings.config.get("translation", {}).get("channels", {})
+            channel_config = channels.get(channel, {})
+            if not channel_has_credentials(channel_config):
+                QMessageBox.warning(
+                    self._main_window,
+                    "未配置翻译服务",
+                    f"当前翻译渠道「{channel}」未配置 API 密钥。\n\n请点击「设置」按钮进行配置。",
+                )
+                self._main_window.set_running(False)
+                return
 
         self._is_running = True
         self._consecutive_errors = 0
         self._channel_error_count = 0
         self._failed_channels.clear()
         self._notify_channel_state()
-        self._last_ocr_text = ""
+        self._pending_slot.clear()
+        self._slot_seq = 0
+        self._consuming = False
+        self._last_blocks.clear()
+        self._result_window.clear_entries()
         self._result_window.show()
         self._show_region_overlay()
         self._main_window.set_running(True)
@@ -178,18 +223,56 @@ class AppController(QObject):
     def _stop_pipeline(self) -> None:
         self._is_running = False
         self._pipeline_timer.stop()
-        self._cleanup_block_worker()
-        if self._current_worker and self._current_worker.isRunning():
-            self._current_worker.quit()
-            self._current_worker.wait(1000)
-        self._pending_blocks = []
+        self._consuming = False
+
+        # 清理翻译 worker
+        if self._current_worker is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                try:
+                    self._current_worker.translation_done.disconnect(self._on_translation_done)
+                except (TypeError, RuntimeError):
+                    pass
+                try:
+                    self._current_worker.translation_error.disconnect(self._on_translation_error)
+                except (TypeError, RuntimeError):
+                    pass
+            if self._current_worker.isRunning():
+                self._current_worker.quit()
+                self._current_worker.wait(1000)
+        self._current_worker = None
+
+        # 清理 OCR worker
+        if self._pipeline_worker is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                try:
+                    self._pipeline_worker.ocr_done.disconnect(self._on_ocr_done)
+                except (TypeError, RuntimeError):
+                    pass
+                try:
+                    self._pipeline_worker.ocr_error.disconnect(self._on_ocr_error)
+                except (TypeError, RuntimeError):
+                    pass
+            if self._pipeline_worker.isRunning():
+                if not self._pipeline_worker.wait(5000):
+                    logger.warning("OCR 工作线程未能在 5 秒内结束，强制终止")
+                    self._pipeline_worker.terminate()
+                    self._pipeline_worker.wait(1000)
+        self._pipeline_worker = None
+
+        self._pending_slot.clear()
+        self._result_window.clear_entries()
         self._result_window.hide()
         self._region_overlay.hide()
         self._main_window.set_running(False)
         self._tray_start_action.setVisible(True)
         self._tray_stop_action.setVisible(False)
 
+    # ─── OCR 采集循环（生产者）───────────────────
+
     def _on_pipeline_tick(self) -> None:
+        """定时器触发：截图 → OCR，不再等待翻译。"""
         if not self._is_running:
             return
 
@@ -197,13 +280,11 @@ class AppController(QObject):
             self._stop_pipeline()
             return
 
-        # 翻译或 OCR 正在进行中则跳过本轮
-        if self._current_worker and self._current_worker.isRunning():
-            return
+        # 仅当 OCR Worker 在跑时跳过（不等翻译）
         if self._pipeline_worker and self._pipeline_worker.isRunning():
+            self._schedule_next_tick()
             return
 
-        # 截图在主线程（mss 很快，<10ms），OCR 在后台线程
         image = self._capture.capture_region(self._selected_region)
         if image is None:
             self._schedule_next_tick()
@@ -222,41 +303,129 @@ class AppController(QObject):
             self._schedule_next_tick()
             return
 
-        if levenshtein_similarity(text, self._last_ocr_text) >= SIMILARITY_THRESHOLD:
-            self._schedule_next_tick()
-            return
-
-        self._last_ocr_text = text
-
-        # 读取分块数据（PipelineWorker 已存储）
+        # 读取分块数据
         blocks = self._pipeline_worker._blocks if self._pipeline_worker else []
 
+        if blocks and len(blocks) > 1:
+            block_texts = []
+            for b in blocks:
+                bt = b.get("text", "").strip()
+                if not is_empty_or_noise(bt):
+                    block_texts.append(bt)
+
+            if block_texts:
+                # 和上次的多块结果整体比对
+                if len(block_texts) == len(self._last_blocks):
+                    all_same = True
+                    for new, old in zip(block_texts, self._last_blocks):
+                        if levenshtein_similarity(new, old) < SIMILARITY_THRESHOLD:
+                            all_same = False
+                            break
+                    if all_same:
+                        self._schedule_next_tick()
+                        return
+
+                self._last_blocks = block_texts.copy()
+                # 按位置逐块比对：对应位置的旧条目一致则跳过
+                saved_slot_len = len(self._pending_slot)
+                n = len(block_texts)
+                for i, bt in enumerate(block_texts):
+                    pos = saved_slot_len - n + i
+                    if 0 <= pos < saved_slot_len:
+                        old = self._pending_slot[pos]
+                        if levenshtein_similarity(bt, old.text) >= SIMILARITY_THRESHOLD:
+                            continue  # 该位置的文字没变
+                    # 该块有变化，走正常流程
+                    self._process_ocr_text(bt)
+        else:
+            self._last_blocks = []
+            self._process_ocr_text(text)
+
+        self._schedule_next_tick()
+
+    def _process_ocr_text(self, text: str) -> None:
+        """处理单条 OCR 文本：相似度过滤 → 入槽 → 展示 → 消费。"""
         source_lang = self._settings.get("general.source_lang", "auto")
         target_lang = self._settings.get("general.target_lang", "zh")
 
-        if blocks and len(blocks) > 1:
-            # ── 多文本块模式：按位置分行翻译 ──
-            self._translate_block_chain(blocks, source_lang, target_lang)
-        else:
-            # ── 单文本模式（原有逻辑） ──
-            self._result_window.update_ocr_text(text)
-
-            cached = self._cache.get(text, source_lang, target_lang)
-            if cached is not None:
-                self._result_window.update_translation(cached)
-                self._consecutive_errors = 0
-                self._schedule_next_tick()
+        # 相似度过滤：从最新到最旧比对槽内条目
+        for i in range(len(self._pending_slot) - 1, -1, -1):
+            existing = self._pending_slot[i]
+            if levenshtein_similarity(text, existing.text) >= SIMILARITY_THRESHOLD:
+                if i == len(self._pending_slot) - 1:
+                    # 和最新一条重复 → 文字没变，不展示
+                    pass
+                else:
+                    # 和更早的历史条目重复 → 文字重新出现，展示并复用翻译
+                    cached = self._cache.get(existing.text, source_lang, target_lang)
+                    self._result_window.add_entry(
+                        existing.seq_id, existing.text, cached
+                    )
                 return
 
-            self._start_translation(text, source_lang, target_lang)
+        # 未命中：新建槽条目
+        self._slot_seq += 1
+        seq_id = self._slot_seq
+        entry = SlotEntry(seq_id=seq_id, text=text)
+        self._pending_slot.append(entry)
+
+        # 槽容量控制：移除最老的非翻译中条目
+        while len(self._pending_slot) > MAX_PENDING_SLOT:
+            removed = False
+            for e in self._pending_slot:
+                if e.status != "translating":
+                    self._pending_slot.remove(e)
+                    removed = True
+                    break
+            if not removed:
+                # 槽中所有条目都在翻译中，移除最老的
+                self._pending_slot.pop(0)
+            else:
+                break
+
+        # 添加展示条目（加载动画）
+        self._result_window.add_entry(seq_id, source_text=text)
+
+        # 启动消费（如果空闲）
+        self._try_consume_slot()
 
     def _on_ocr_error(self, error_msg: str) -> None:
         logger.warning("OCR 失败: %s", error_msg)
         self._schedule_next_tick()
 
-    def _start_translation(self, text: str, source_lang: str, target_lang: str) -> None:
+    # ─── 翻译消费循环（消费者）───────────────────
+
+    def _try_consume_slot(self) -> None:
+        """从槽中取下一个 pending 条目，启动翻译。"""
+        if self._consuming:
+            return
+
+        # 找到下一个 pending 条目
+        for entry in self._pending_slot:
+            if entry.status == "pending":
+                entry.status = "translating"
+                self._consuming = True
+
+                source_lang = self._settings.get("general.source_lang", "auto")
+                target_lang = self._settings.get("general.target_lang", "zh")
+
+                cached = self._cache.get(entry.text, source_lang, target_lang)
+                if cached is not None:
+                    entry.translated = cached
+                    entry.status = "done"
+                    self._result_window.update_entry_translation(entry.seq_id, cached)
+                    self._consuming = False
+                    self._try_consume_slot()
+                    return
+
+                self._start_translation(entry, source_lang, target_lang)
+                return
+
+    def _start_translation(
+        self, entry: SlotEntry, source_lang: str, target_lang: str
+    ) -> None:
         self._current_worker = TranslationWorker(
-            self._translator, text, source_lang, target_lang
+            self._translator, entry.text, source_lang, target_lang
         )
         self._current_worker.translation_done.connect(self._on_translation_done)
         self._current_worker.translation_error.connect(self._on_translation_error)
@@ -266,10 +435,24 @@ class AppController(QObject):
         source_lang = self._settings.get("general.source_lang", "auto")
         target_lang = self._settings.get("general.target_lang", "zh")
         self._cache.put(original, source_lang, target_lang, translated)
-        self._result_window.update_translation(translated)
+
+        # 更新槽中匹配的条目
+        for entry in self._pending_slot:
+            if entry.text == original and entry.status == "translating":
+                entry.translated = translated
+                entry.status = "done"
+                break
+
+        # 更新所有展示条目中匹配 seq_id 的
+        for entry in self._pending_slot:
+            if entry.text == original:
+                self._result_window.update_entry_translation(entry.seq_id, translated)
+
         self._consecutive_errors = 0
         self._channel_error_count = 0
-        self._schedule_next_tick()
+        self._consuming = False
+
+        self._try_consume_slot()
 
     def _on_translation_error(self, error_msg: str) -> None:
         self._consecutive_errors += 1
@@ -277,7 +460,12 @@ class AppController(QObject):
         channel = self._settings.get("translation.active_channel", "youdao")
         logger.warning("翻译失败 (渠道 %s 第%d次): %s", channel, self._channel_error_count, error_msg)
 
-        # 首次失败时标记为会话级失败（红叉）
+        # 标记失败条目
+        for entry in self._pending_slot:
+            if entry.status == "translating":
+                entry.status = "pending"  # 恢复为 pending，允许重试
+                break
+
         if self._channel_error_count == 1:
             self._channel_failed.add(channel)
             self._notify_channel_state()
@@ -286,7 +474,8 @@ class AppController(QObject):
             if self._settings.get("translation.auto_switch_channel", True):
                 if self._try_switch_channel():
                     self._channel_error_count = 0
-                    self._schedule_next_tick()
+                    self._consuming = False
+                    self._try_consume_slot()
                     return
             # 自动切换已关闭 或 所有可用渠道均已失败
             self._stop_pipeline()
@@ -297,10 +486,12 @@ class AppController(QObject):
                 5000,
             )
         else:
-            self._schedule_next_tick()
+            self._consuming = False
+            self._try_consume_slot()
+
+    # ─── 渠道管理 ─────────────────────────────
 
     def _try_switch_channel(self) -> bool:
-        """尝试切换到下一个已配置凭证的渠道，按配置顺序。返回 True 表示切换成功。"""
         current = self._settings.get("translation.active_channel", "youdao")
         channels = self._settings.config.get("translation", {}).get("channels", {})
 
@@ -317,6 +508,8 @@ class AppController(QObject):
             name = channel_names[idx]
             if name in self._failed_channels or name in self._channel_failed:
                 continue
+            if is_plugin_channel(name):
+                continue  # 插件渠道不参与自动切换
             cfg = channels.get(name, {})
             if channel_has_credentials(cfg):
                 self._settings.set("translation.active_channel", name)
@@ -333,7 +526,6 @@ class AppController(QObject):
         return False
 
     def switch_channel(self, name: str) -> None:
-        """手动切换翻译渠道（从主窗口下拉菜单触发）。"""
         current = self._settings.get("translation.active_channel", "youdao")
         if name == current:
             return
@@ -342,7 +534,6 @@ class AppController(QObject):
             name, self._settings.config.get("translation", {})
         )
         self._cache.clear()
-        # 切换后允许自动切换回头再尝试当前渠道
         self._failed_channels.discard(name)
         display = CHANNEL_DISPLAY_NAMES.get(name, name)
         self._result_window.show_notification(f"已切换至 {display}")
@@ -350,18 +541,18 @@ class AppController(QObject):
         logger.info("手动切换翻译渠道: %s → %s", current, name)
 
     def _on_channel_verified(self, channel: str) -> None:
-        """设置中测试连接成功后，清除该渠道的失败标记。"""
         if channel in self._channel_failed:
             self._channel_failed.discard(channel)
             self._notify_channel_state()
             logger.info("渠道 %s 测试连接成功，已清除失败标记", channel)
 
     def _notify_channel_state(self) -> None:
-        """通知主窗口更新渠道下拉菜单状态。"""
         self._main_window.set_channel_state(
             active=self._settings.get("translation.active_channel", "youdao"),
             failed=self._channel_failed.copy(),
         )
+
+    # ─── Timer ────────────────────────────────
 
     def _schedule_next_tick(self) -> None:
         if self._is_running:
@@ -372,107 +563,7 @@ class AppController(QObject):
             )
             self._pipeline_timer.start(interval)
 
-    # ─── 分块翻译 ─────────────────────────────────
-
-    def _translate_block_chain(self, blocks: list[dict], source_lang: str,
-                               target_lang: str) -> None:
-        """启动分块翻译流水线：逐块翻译，缓存命中直接填充。"""
-        self._pending_blocks = blocks
-        self._block_index = 0
-        self._block_source_lang = source_lang
-        self._block_target_lang = target_lang
-        self._result_window.show_ocr_blocks(blocks)
-        self._translate_next_block()
-
-    def _translate_next_block(self) -> None:
-        """处理下一个待翻译块。缓存命中跳过，未命中启动 TranslationWorker。"""
-        if not self._is_running:
-            return
-
-        # 跳过已缓存的块
-        while self._block_index < len(self._pending_blocks):
-            block = self._pending_blocks[self._block_index]
-            cached = self._cache.get(
-                block["text"], self._block_source_lang, self._block_target_lang
-            )
-            if cached is not None:
-                block["translated"] = cached
-                self._block_index += 1
-                continue
-            break
-
-        # 全部完成
-        if self._block_index >= len(self._pending_blocks):
-            self._result_window.update_translation_blocks(self._pending_blocks)
-            self._consecutive_errors = 0
-            self._channel_error_count = 0
-            self._schedule_next_tick()
-            return
-
-        block = self._pending_blocks[self._block_index]
-        self._current_worker = TranslationWorker(
-            self._translator, block["text"],
-            self._block_source_lang, self._block_target_lang,
-        )
-        self._current_worker.translation_done.connect(self._on_block_done)
-        self._current_worker.translation_error.connect(self._on_block_error)
-        self._current_worker.start()
-
-    def _cleanup_block_worker(self) -> None:
-        """断开当前分块翻译 worker 的信号，防止误触发下一个块。"""
-        if self._current_worker is None:
-            return
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            try:
-                self._current_worker.translation_done.disconnect(self._on_block_done)
-            except (TypeError, RuntimeError):
-                pass
-            try:
-                self._current_worker.translation_error.disconnect(self._on_block_error)
-            except (TypeError, RuntimeError):
-                pass
-
-    def _on_block_done(self, original: str, translated: str) -> None:
-        """当前块翻译成功，缓存结果并继续下一个。"""
-        self._cleanup_block_worker()
-        self._cache.put(
-            original, self._block_source_lang, self._block_target_lang, translated
-        )
-        block = self._pending_blocks[self._block_index]
-        block["translated"] = translated
-        self._consecutive_errors = 0
-        self._channel_error_count = 0
-        self._block_index += 1
-        self._result_window.update_translation_blocks(self._pending_blocks)
-        self._translate_next_block()
-
-    def _on_block_error(self, error_msg: str) -> None:
-        """当前块翻译失败，标记失败后继续处理剩余块。"""
-        self._cleanup_block_worker()
-        self._consecutive_errors += 1
-        self._channel_error_count += 1
-        channel = self._settings.get("translation.active_channel", "youdao")
-        logger.warning("分块翻译失败 (渠道 %s): %s", channel, error_msg)
-
-        block = self._pending_blocks[self._block_index]
-        block["translated"] = "[翻译失败]"
-
-        if self._channel_error_count == 1:
-            self._channel_failed.add(channel)
-            self._notify_channel_state()
-
-        if self._channel_error_count >= CHANNEL_FAIL_THRESHOLD:
-            if self._settings.get("translation.auto_switch_channel", True):
-                if self._try_switch_channel():
-                    self._channel_error_count = 0
-                    # 用新渠道重试当前块
-                    self._translate_next_block()
-                    return
-
-        self._block_index += 1
-        self._result_window.update_translation_blocks(self._pending_blocks)
-        self._translate_next_block()
+    # ─── 配置变更 ─────────────────────────────
 
     def _on_config_changed(self, key: str, value) -> None:
         if key == "translation.active_channel":
@@ -501,6 +592,8 @@ class AppController(QObject):
             start_stop_key = self._settings.get("hotkeys.start_stop", "Ctrl+Shift+T")
             self._hotkey_manager.update_hotkeys(select_key, start_stop_key)
 
+    # ─── 区域遮罩 ─────────────────────────────
+
     def _show_region_overlay(self) -> None:
         if self._selected_region is None:
             return
@@ -511,12 +604,25 @@ class AppController(QObject):
         self._region_overlay.show()
 
     def _on_region_overlay_changed(self, rect: QRect) -> None:
-        """用户拖拽 RegionOverlay 调整选区后同步更新。"""
         self._selected_region = rect
         self._settings.set("general.region", {
             "x": rect.x(), "y": rect.y(),
             "width": rect.width(), "height": rect.height(),
         })
+        self._settings.save()
+
+    # ─── 结果窗口设置 ──────────────────────────
+
+    def _on_result_window_resized(self, width: int, height: int) -> None:
+        """用户拖动结果窗口边框缩放后，持久化尺寸和位置。
+
+        直接写 config 绕开 set()，避免触发 config_changed →
+        _apply_result_window_settings → move(旧坐标) 导致位置重置。
+        """
+        rw = self._settings.config.setdefault("result_window", {})
+        rw["width"] = width
+        rw["x"] = self._result_window.x()
+        rw["y"] = self._result_window.y()
         self._settings.save()
 
     def _apply_result_window_settings(self) -> None:
@@ -527,8 +633,9 @@ class AppController(QObject):
             opacity = self._settings.get("result_window.opacity", 0.85)
             self._region_overlay.set_style(bg, opacity)
 
+    # ─── 全局快捷键 ────────────────────────────
+
     def _init_hotkeys(self) -> None:
-        """从配置读取快捷键并注册。"""
         enabled = self._settings.get("hotkeys.enabled", True)
         select_key = self._settings.get("hotkeys.select_region", "Ctrl+Shift+R")
         start_stop_key = self._settings.get("hotkeys.start_stop", "Ctrl+Shift+T")
@@ -537,17 +644,14 @@ class AppController(QObject):
         )
 
     def _on_hotkey_select_region(self) -> None:
-        """热键：选择区域。"""
         if self._is_running:
-            return  # 翻译运行中不触发热键选择区域
-        # 需要主窗口可见才能触发区域选择
+            return
         self._main_window.show()
         self._main_window.raise_()
         self._main_window.activateWindow()
         self._main_window.trigger_select_region()
 
     def _on_hotkey_start_stop(self) -> None:
-        """热键：开始/停止翻译。"""
         if self._is_running:
             self._stop_pipeline()
         else:

@@ -18,7 +18,6 @@ def _get_pytesseract():
     if _pytesseract is None:
         import pytesseract
         if getattr(sys, "frozen", False):
-            import os as _os
             base = _os.path.dirname(sys.executable)
             pytesseract.pytesseract.tesseract_cmd = _os.path.join(
                 base, "tesseract", "tesseract.exe"
