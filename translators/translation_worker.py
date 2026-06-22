@@ -34,3 +34,6 @@ class TranslationWorker(QThread):
         except TranslationError as e:
             logger.warning("翻译工作线程失败: %s", e)
             self.translation_error.emit(str(e))
+        except Exception as e:
+            logger.exception("翻译工作线程未预期异常: %s", e)
+            self.translation_error.emit(str(e))

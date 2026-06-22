@@ -31,6 +31,10 @@ class TranslationService(ABC):
     @abstractmethod
     def validate_credentials(self) -> bool: ...
 
+    def warmup(self) -> None:
+        """预热：提前加载模型等资源（可选，默认空操作）。"""
+        pass
+
 
 def channel_has_credentials(cfg: dict) -> bool:
     """检查渠道是否已配置凭证（至少填写了一个非 enabled 字段）。"""

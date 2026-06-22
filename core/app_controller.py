@@ -95,6 +95,7 @@ class AppController(QObject):
         self._connect_signals()
         self._apply_result_window_settings()
         self._init_hotkeys()
+        self._warmup_translator()
 
     # ─── 托盘 ─────────────────────────────────
 
@@ -516,6 +517,7 @@ class AppController(QObject):
                 self._translator = create_translator(
                     name, self._settings.config.get("translation", {})
                 )
+                self._translator.warmup()
                 self._cache.clear()
                 display = CHANNEL_DISPLAY_NAMES.get(name, name)
                 self._result_window.show_notification(f"⚠ 已自动切换至 {display}")
@@ -533,6 +535,7 @@ class AppController(QObject):
         self._translator = create_translator(
             name, self._settings.config.get("translation", {})
         )
+        self._translator.warmup()
         self._cache.clear()
         self._failed_channels.discard(name)
         display = CHANNEL_DISPLAY_NAMES.get(name, name)
@@ -571,6 +574,7 @@ class AppController(QObject):
                 self._translator = create_translator(
                     value, self._settings.config.get("translation", {})
                 )
+                self._translator.warmup()
                 self._cache.clear()
                 self._notify_channel_state()
             except ValueError as e:
@@ -642,6 +646,10 @@ class AppController(QObject):
         self._hotkey_manager.init(
             self._main_window, select_key, start_stop_key, enabled
         )
+
+    def _warmup_translator(self) -> None:
+        """如果当前渠道支持预热（如本地翻译），在后台加载模型。"""
+        self._translator.warmup()
 
     def _on_hotkey_select_region(self) -> None:
         if self._is_running:

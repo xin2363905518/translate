@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os as _os
+import threading
 
 from translators.translator import TranslationError, TranslationService
 
@@ -104,6 +105,7 @@ class LocalTranslator(TranslationService):
         self._tokenizer = None    # transformers NLLB tokenizer
         self._detector = None     # langdetect.detect
         self._loaded = False
+        self._load_lock = threading.Lock()
 
     # ─── 公开接口 ─────────────────────────────
 
@@ -115,6 +117,15 @@ class LocalTranslator(TranslationService):
         if not text.strip():
             return text
 
+        try:
+            return self._do_translate(text, source_lang, target_lang)
+        except TranslationError:
+            raise
+        except Exception as e:
+            raise TranslationError(f"本地翻译异常: {e}") from e
+
+    def _do_translate(self, text: str, source_lang: str, target_lang: str) -> str:
+        """翻译内部实现。"""
         self._lazy_load()
 
         # 确定目标 FLORES 编码
@@ -141,57 +152,88 @@ class LocalTranslator(TranslationService):
                 return True
         return False
 
+    # ─── 预热 ─────────────────────────────────
+
+    def warmup(self) -> None:
+        """在后台线程中预热模型，不阻塞 UI。
+
+        程序启动时由 AppController 调用（当当前渠道为本地翻译时）。
+        预热失败不抛异常，首次翻译时会再次尝试加载。
+        """
+        def _warm() -> None:
+            try:
+                self._lazy_load()
+            except Exception:
+                logger.warning("本地翻译模型预热失败，将在首次翻译时重试", exc_info=True)
+
+        t = threading.Thread(target=_warm, daemon=True, name="warmup-local")
+        t.start()
+
     # ─── 延迟加载 ─────────────────────────────
 
     def _lazy_load(self) -> None:
-        """延迟加载：首次翻译时加载模型、tokenizer、语言检测器。"""
+        """延迟加载：首次翻译时加载模型、tokenizer、语言检测器。
+
+        线程安全：多线程同时调用时只加载一次。
+        """
         if self._loaded:
             return
 
-        errors: list[str] = []
+        with self._load_lock:
+            if self._loaded:
+                return
 
-        # 1. ctranslate2 模型
-        try:
-            import ctranslate2
-            device = _os.environ.get("CT2_DEVICE", self._device)
-            self._translator = ctranslate2.Translator(
-                self._model_dir, device=device,
-                inter_threads=2, intra_threads=2,
-            )
-            logger.info("ctranslate2 模型已加载 (%s, device=%s)", self._model_dir, device)
-        except Exception as e:
-            errors.append(f"ctranslate2 模型: {e}")
+            errors: list[str] = []
 
-        # 2. tokenizer（优先从 HuggingFace 缓存加载，其次本地模型目录）
-        try:
-            from transformers import AutoTokenizer
+            # 1. ctranslate2 模型
             try:
-                self._tokenizer = AutoTokenizer.from_pretrained(
-                    _MODEL_NAME, src_lang="eng_Latn"
+                import ctranslate2
+                device = _os.environ.get("CT2_DEVICE", self._device)
+                self._translator = ctranslate2.Translator(
+                    self._model_dir, device=device,
+                    inter_threads=2, intra_threads=2,
                 )
-            except Exception:
-                self._tokenizer = AutoTokenizer.from_pretrained(
-                    self._model_dir, src_lang="eng_Latn"
-                )
-            logger.info("NLLB tokenizer 已加载")
-        except Exception as e:
-            errors.append(f"tokenizer: {e}")
+                logger.info("ctranslate2 模型已加载 (%s, device=%s)", self._model_dir, device)
+            except Exception as e:
+                errors.append(f"ctranslate2 模型: {e}")
 
-        # 3. 语言检测器
-        try:
-            from langdetect import detect as langdetect_detect
-            from langdetect.lang_detect_exception import LangDetectException
-            self._detector = langdetect_detect
-            self._detector_exc = LangDetectException
-        except Exception as e:
-            logger.warning("langdetect 加载失败，自动语言检测将使用启发式方法: %s", e)
-            self._detector = None
-            self._detector_exc = Exception
+            # 2. tokenizer（优先从本地模型目录加载，避免国内网络 HuggingFace 超时）
+            try:
+                from transformers import AutoTokenizer
+                _tk_kwargs = {"src_lang": "eng_Latn", "fix_mistral_regex": True}
+                try:
+                    self._tokenizer = AutoTokenizer.from_pretrained(
+                        self._model_dir, **_tk_kwargs
+                    )
+                except TypeError:
+                    # 旧版 transformers 不支持 fix_mistral_regex 参数
+                    del _tk_kwargs["fix_mistral_regex"]
+                    self._tokenizer = AutoTokenizer.from_pretrained(
+                        self._model_dir, **_tk_kwargs
+                    )
+                except Exception:
+                    self._tokenizer = AutoTokenizer.from_pretrained(
+                        _MODEL_NAME, **_tk_kwargs
+                    )
+                logger.info("NLLB tokenizer 已加载")
+            except Exception as e:
+                errors.append(f"tokenizer: {e}")
 
-        if errors:
-            raise TranslationError("本地翻译初始化失败:\n" + "\n".join(errors))
+            # 3. 语言检测器
+            try:
+                from langdetect import detect as langdetect_detect
+                from langdetect.lang_detect_exception import LangDetectException
+                self._detector = langdetect_detect
+                self._detector_exc = LangDetectException
+            except Exception as e:
+                logger.warning("langdetect 加载失败，自动语言检测将使用启发式方法: %s", e)
+                self._detector = None
+                self._detector_exc = Exception
 
-        self._loaded = True
+            if errors:
+                raise TranslationError("本地翻译初始化失败:\n" + "\n".join(errors))
+
+            self._loaded = True
 
     # ─── 翻译核心 ─────────────────────────────
 
