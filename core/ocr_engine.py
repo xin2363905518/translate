@@ -203,4 +203,8 @@ class OcrEngine:
         full_text = full_text.replace("\r\n", "\n").replace("\r", "\n")
         lines = [line.strip() for line in full_text.split("\n")]
         lines = [line for line in lines if line]
+
+        if full_text:
+            logger.debug("[DEBUG-ocr] 识别结果: text=%.150s, blocks=%d", full_text[:150], len(blocks))
+
         return "\n".join(lines), blocks

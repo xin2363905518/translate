@@ -51,15 +51,15 @@ exit /b 1
 :tesseract_ok
 echo [OK] tesseract.exe found >> "%LOGFILE%"
 
-echo [1/3] Cleaning old build...
-echo [1/3] Cleaning >> "%LOGFILE%"
+echo [1/4] Cleaning old build...
+echo [1/4] Cleaning >> "%LOGFILE%"
 if exist build rmdir /s /q build >> "%LOGFILE%" 2>&1
 if exist dist_pkg rmdir /s /q dist_pkg >> "%LOGFILE%" 2>&1
 echo       Done.
 echo.
 
-echo [2/3] Building with PyInstaller (this may take 1-2 minutes)...
-echo [2/3] PyInstaller >> "%LOGFILE%"
+echo [2/4] Building with PyInstaller (this may take 1-2 minutes)...
+echo [2/4] PyInstaller >> "%LOGFILE%"
 "%VENV%\python.exe" -m PyInstaller --noconfirm --distpath dist_pkg main.spec 1>>"%LOGFILE%" 2>&1
 if not %ERRORLEVEL% equ 0 goto :build_failed
 echo [OK] PyInstaller done >> "%LOGFILE%"
@@ -76,8 +76,8 @@ exit /b 1
 echo       Done.
 echo.
 
-echo [3/3] Copying Tesseract runtime...
-echo [3/3] Copy Tesseract >> "%LOGFILE%"
+echo [3/4] Copying Tesseract runtime...
+echo [3/4] Copy Tesseract >> "%LOGFILE%"
 if not exist "%DIST_DIR%" mkdir "%DIST_DIR%" >> "%LOGFILE%" 2>&1
 mkdir "%DIST_DIR%\tesseract" >> "%LOGFILE%" 2>&1
 copy /Y "%TESSERACT_SRC%\tesseract.exe" "%DIST_DIR%\tesseract\" >> "%LOGFILE%" 2>&1
@@ -88,6 +88,18 @@ if exist "%TESSERACT_SRC%\tessdata" (
     copy /Y "%TESSERACT_SRC%\tessdata\chi_sim.traineddata" "%DIST_DIR%\tesseract\tessdata\" >> "%LOGFILE%" 2>&1
 )
 echo [OK] Tesseract copied >> "%LOGFILE%"
+echo       Done.
+echo.
+
+echo [4/4] Copying plugins...
+echo [4/4] Copy plugins >> "%LOGFILE%"
+if exist "%~dp0plugins" (
+    mkdir "%DIST_DIR%\plugins" 2>nul
+    xcopy /E /I /Y "%~dp0plugins\*" "%DIST_DIR%\plugins\" >> "%LOGFILE%" 2>&1
+    for /d /r "%DIST_DIR%\plugins" %%d in (__pycache__) do @if exist "%%d" rmdir /s /q "%%d"
+) else (
+    echo       plugins/ not found, skipping >> "%LOGFILE%"
+)
 echo       Done.
 echo.
 

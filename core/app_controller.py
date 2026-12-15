@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import warnings
 from dataclasses import dataclass
 
@@ -23,6 +24,7 @@ from utils.constants import (
     MAX_CAPTURE_INTERVAL_MS,
     MAX_PENDING_SLOT,
     MIN_CAPTURE_INTERVAL_MS,
+    REQUEST_TIMEOUT_SEC,
     SIMILARITY_THRESHOLD,
     resource_path,
 )
@@ -62,10 +64,19 @@ class AppController(QObject):
             lang="+".join(self._settings.get("general.ocr_languages", ["eng", "chi_sim"])),
             enable_preprocessing=self._settings.get("general.ocr_preprocessing", True),
         )
-        self._translator = create_translator(
-            self._settings.get("translation.active_channel", "youdao"),
-            self._settings.config.get("translation", {}),
-        )
+        active_channel = self._settings.get("translation.active_channel", "youdao")
+        try:
+            self._translator = create_translator(
+                active_channel,
+                self._settings.config.get("translation", {}),
+            )
+        except ValueError:
+            logger.warning("渠道 '%s' 不可用，回退到 youdao", active_channel)
+            self._settings.set("translation.active_channel", "youdao")
+            self._translator = create_translator(
+                "youdao",
+                self._settings.config.get("translation", {}),
+            )
         self._cache = TranslationCache()
         self._pipeline_timer = QTimer(self)
         self._pipeline_timer.setSingleShot(True)
@@ -95,7 +106,10 @@ class AppController(QObject):
         self._connect_signals()
         self._apply_result_window_settings()
         self._init_hotkeys()
-        self._warmup_translator()
+        self._restore_region()
+        # 将预热推迟到事件循环启动后执行，避免重型库导入阻塞主窗口渲染
+        QTimer.singleShot(0, self._warmup_translator)
+        QTimer.singleShot(0, self._warmup_ocr)
 
     # ─── 托盘 ─────────────────────────────────
 
@@ -156,6 +170,17 @@ class AppController(QObject):
             self._main_window.raise_()
             self._main_window.activateWindow()
 
+    def _restore_region(self) -> None:
+        """从配置恢复上次选择的区域。"""
+        region_dict = self._settings.get("general.region", {})
+        if isinstance(region_dict, dict) and region_dict.get("x") is not None:
+            rect = QRect(
+                region_dict["x"], region_dict["y"],
+                region_dict["width"], region_dict["height"],
+            )
+            self._selected_region = rect
+            self._main_window.set_region(rect)
+
     def _on_region_set(self, rect: QRect) -> None:
         self._selected_region = rect
         self._settings.set("general.region", {
@@ -185,6 +210,15 @@ class AppController(QObject):
                     f"请运行下载脚本:\n"
                     f"  python plugins/local_translator/download_model.py\n\n"
                     f"或点击「设置」→ 翻译 → 选择本地渠道 → 下载模型。",
+                )
+                self._main_window.set_running(False)
+                return
+            # 检查模型是否已加载就绪
+            if not self._translator.is_ready:
+                QMessageBox.warning(
+                    self._main_window,
+                    "模型加载中",
+                    "本地翻译模型正在加载中，请稍候再试。",
                 )
                 self._main_window.set_running(False)
                 return
@@ -219,7 +253,8 @@ class AppController(QObject):
             MIN_CAPTURE_INTERVAL_MS,
             min(MAX_CAPTURE_INTERVAL_MS, self._settings.get("general.ocr_interval_ms", 1000)),
         )
-        self._pipeline_timer.start(interval)
+        # 首次 tick 立即触发（interval=0），后续由 _schedule_next_tick 按正常间隔调度
+        self._pipeline_timer.start(0)
 
     def _stop_pipeline(self) -> None:
         self._is_running = False
@@ -240,7 +275,11 @@ class AppController(QObject):
                     pass
             if self._current_worker.isRunning():
                 self._current_worker.quit()
-                self._current_worker.wait(1000)
+                timeout = self._settings.get("translation.request_timeout_sec", REQUEST_TIMEOUT_SEC)
+                if not self._current_worker.wait(timeout * 1000):
+                    logger.warning("翻译工作线程未能在 %d 秒内结束，强制终止", timeout)
+                    self._current_worker.terminate()
+                    self._current_worker.wait()
         self._current_worker = None
 
         # 清理 OCR worker
@@ -346,6 +385,8 @@ class AppController(QObject):
 
     def _process_ocr_text(self, text: str) -> None:
         """处理单条 OCR 文本：相似度过滤 → 入槽 → 展示 → 消费。"""
+        logger.debug("[DEBUG-ocr] 处理OCR文本: text=%.120s, slot_len=%d", text[:120], len(self._pending_slot))
+
         source_lang = self._settings.get("general.source_lang", "auto")
         target_lang = self._settings.get("general.target_lang", "zh")
 
@@ -358,10 +399,15 @@ class AppController(QObject):
                     pass
                 else:
                     # 和更早的历史条目重复 → 文字重新出现，展示并复用翻译
-                    cached = self._cache.get(existing.text, source_lang, target_lang)
-                    self._result_window.add_entry(
-                        existing.seq_id, existing.text, cached
-                    )
+                    # 检查是否已有同名展示条目，避免重复添加
+                    if not self._result_window.has_entry_for_seq(existing.seq_id):
+                        cached = self._cache.get(existing.text, source_lang, target_lang)
+                        self._result_window.add_entry(
+                            existing.seq_id, existing.text, cached
+                        )
+                    else:
+                        logger.debug("[DEBUG-ocr] 跳过重复条目: seq_id=%d, text=%.80s",
+                                     existing.seq_id, existing.text[:80])
                 return
 
         # 未命中：新建槽条目
@@ -425,6 +471,13 @@ class AppController(QObject):
     def _start_translation(
         self, entry: SlotEntry, source_lang: str, target_lang: str
     ) -> None:
+        # 安全防护：不替换仍在运行的 Worker（已被 _consuming 保护，但防御性保留）
+        if self._current_worker is not None and self._current_worker.isRunning():
+            logger.warning("上一个翻译工作线程尚未结束，放弃本次翻译 (%s)", entry.text[:60])
+            entry.status = "pending"
+            self._consuming = False
+            return
+
         self._current_worker = TranslationWorker(
             self._translator, entry.text, source_lang, target_lang
         )
@@ -433,6 +486,10 @@ class AppController(QObject):
         self._current_worker.start()
 
     def _on_translation_done(self, original: str, translated: str) -> None:
+        if not self._is_running:
+            return
+        logger.debug("[DEBUG-trans] 翻译完成: original=%.120s -> translated=%.120s", original[:120], translated[:120])
+
         source_lang = self._settings.get("general.source_lang", "auto")
         target_lang = self._settings.get("general.target_lang", "zh")
         self._cache.put(original, source_lang, target_lang, translated)
@@ -456,6 +513,8 @@ class AppController(QObject):
         self._try_consume_slot()
 
     def _on_translation_error(self, error_msg: str) -> None:
+        if not self._is_running:
+            return
         self._consecutive_errors += 1
         self._channel_error_count += 1
         channel = self._settings.get("translation.active_channel", "youdao")
@@ -517,7 +576,7 @@ class AppController(QObject):
                 self._translator = create_translator(
                     name, self._settings.config.get("translation", {})
                 )
-                self._translator.warmup()
+                self._manage_warmup_state()
                 self._cache.clear()
                 display = CHANNEL_DISPLAY_NAMES.get(name, name)
                 self._result_window.show_notification(f"⚠ 已自动切换至 {display}")
@@ -535,7 +594,7 @@ class AppController(QObject):
         self._translator = create_translator(
             name, self._settings.config.get("translation", {})
         )
-        self._translator.warmup()
+        self._manage_warmup_state()
         self._cache.clear()
         self._failed_channels.discard(name)
         display = CHANNEL_DISPLAY_NAMES.get(name, name)
@@ -574,7 +633,7 @@ class AppController(QObject):
                 self._translator = create_translator(
                     value, self._settings.config.get("translation", {})
                 )
-                self._translator.warmup()
+                self._manage_warmup_state()
                 self._cache.clear()
                 self._notify_channel_state()
             except ValueError as e:
@@ -649,7 +708,42 @@ class AppController(QObject):
 
     def _warmup_translator(self) -> None:
         """如果当前渠道支持预热（如本地翻译），在后台加载模型。"""
+        self._manage_warmup_state()
+
+    def _manage_warmup_state(self) -> None:
+        """统一管理模型预热 UI 状态：停止旧定时器 → 预热 → 按需启动 spinner + 轮询。"""
+        # 停止旧的轮询定时器
+        if hasattr(self, '_warmup_check_timer'):
+            self._warmup_check_timer.stop()
+
         self._translator.warmup()
+
+        if not self._translator.is_ready:
+            self._main_window.set_running_enabled(False)
+            self._warmup_check_timer = QTimer(self)
+            self._warmup_check_timer.timeout.connect(self._check_warmup_ready)
+            self._warmup_check_timer.start(500)
+        else:
+            self._main_window.set_running_enabled(True)
+
+    def _check_warmup_ready(self) -> None:
+        """轮询检查翻译服务是否就绪（模型加载完成），就绪后启用开始按钮。"""
+        if self._translator.is_ready:
+            self._warmup_check_timer.stop()
+            self._main_window.set_running_enabled(True)
+
+    def _warmup_ocr(self) -> None:
+        """在后台线程中预热 pytesseract + PIL 的延迟导入，消除首次 OCR 的延迟。"""
+        def _warm() -> None:
+            try:
+                from core.ocr_engine import _get_pytesseract
+                _get_pytesseract()
+                logger.debug("OCR 模块后台预热完成")
+            except Exception:
+                logger.warning("OCR 后台预热失败，首次 OCR 时将会正常加载", exc_info=True)
+
+        t = threading.Thread(target=_warm, daemon=True, name="warmup-ocr")
+        t.start()
 
     def _on_hotkey_select_region(self) -> None:
         if self._is_running:

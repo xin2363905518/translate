@@ -1,4 +1,13 @@
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -14,9 +23,8 @@ from ui.result_entry import ResultEntry
 from utils.constants import (
     EDGE_MARGIN,
     ENTRY_SPACING,
+    FIXED_ENTRY_HEIGHT,
     MAX_VISIBLE_ENTRIES,
-    MAX_WINDOW_HEIGHT,
-    MIN_ENTRY_HEIGHT,
 )
 
 
@@ -38,8 +46,17 @@ class ResultWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # 固定窗口高度：最多展示 MAX_VISIBLE_ENTRIES 条，窗口本身不缩放
+        # 条目内容在窗口内自然滚动，超出部分被窗口边界裁剪
         self.setMinimumSize(180, 60)
-        self.resize(360, 200)
+        # 固定窗口高度 = 5 条固定条目 + 间距 + 按钮栏 + 内外边距
+        # 非条目区域 = top(2) + btn_bar(~22) + spacing(4) + bottom(4) = 32px
+        fixed_h = (
+            FIXED_ENTRY_HEIGHT * MAX_VISIBLE_ENTRIES
+            + ENTRY_SPACING * (MAX_VISIBLE_ENTRIES - 1)
+            + 32  # 按钮栏(~22px) + 布局边距 + 间距
+        )
+        self.resize(360, fixed_h)
 
         self._drag_start: QPoint | None = None
         self._resize_edge: str | None = None
@@ -85,14 +102,13 @@ class ResultWindow(QWidget):
         btn_bar.addWidget(self._pin_btn)
         btn_bar.addWidget(self._close_btn)
 
-        # ── 条目容器：顶部 stretch 将条目推到底部 ──
+        # ── 条目容器：条目从上到下排列，整体上滚动画 ──
         self._entries_widget = QWidget()
         self._entries_widget.setStyleSheet("background: transparent;")
         self._entries_layout = QVBoxLayout(self._entries_widget)
         self._entries_layout.setContentsMargins(0, 0, 0, 0)
         self._entries_layout.setSpacing(ENTRY_SPACING)
-        # 顶部 stretch：把条目推到底部堆叠
-        self._entries_layout.addStretch()
+        # 无 stretch：条目自然从上到下排列，超出窗口部分被裁剪
 
         # ── 主布局 ──
         layout = QVBoxLayout(self)
@@ -115,7 +131,7 @@ class ResultWindow(QWidget):
         source_text: str,
         translated: str | None = None,
     ) -> None:
-        """添加新的翻译条目（Toast 气泡），从底部推入。"""
+        """添加新的翻译条目，新条目从底部推入，整列向上滚动。"""
         entry = ResultEntry(
             seq_id=seq_id,
             source_text=source_text,
@@ -128,18 +144,19 @@ class ResultWindow(QWidget):
         if translated is not None:
             entry.set_translation(translated)
 
-        # 插入到 stretch 之前（底部）
-        self._entries_layout.insertWidget(
-            self._entries_layout.count() - 1, entry
-        )
+        # 追加到列表末尾（底部）
+        self._entries_layout.addWidget(entry)
         self._entries.append(entry)
 
-        # 超出限制：移除最老的（顶部）
-        while len(self._entries) > self._max_visible_entries:
-            old = self._entries.pop(0)
-            old.deleteLater()
+        # 入场动画
+        entry.fade_in(250)
 
-        self._adjust_height()
+        # 超出限制：整列向上滚动，最顶条目被窗口上边框裁剪吞没
+        while len(self._entries) > self._max_visible_entries:
+            self._animate_scroll_up()
+
+        # 条目未满时垂直居中
+        self._rebalance_entries()
 
     def update_entry_translation(self, seq_id: int, text: str) -> None:
         """更新指定序号的条目译文。一个 seq_id 可能对应多个展示条目。"""
@@ -147,11 +164,22 @@ class ResultWindow(QWidget):
             if entry.seq_id == seq_id:
                 entry.set_translation(text)
 
+    def has_entry_for_seq(self, seq_id: int) -> bool:
+        """检查是否已有指定 seq_id 的展示条目。"""
+        return any(e.seq_id == seq_id for e in self._entries)
+
     def clear_entries(self) -> None:
-        """清空所有条目。"""
+        """清空所有条目，重置偏移。"""
         for entry in self._entries:
+            self._entries_layout.removeWidget(entry)
+            entry.hide()
             entry.deleteLater()
         self._entries.clear()
+        # 重置滚动偏移
+        m = self._entries_layout.contentsMargins()
+        self._entries_layout.setContentsMargins(m.left(), 0, m.right(), m.bottom())
+        # 清空后无需居中，但统一清理
+        self._rebalance_entries()
 
     def update_content(self, ocr_text: str, translation: str) -> None:
         """预览模式：清空并显示一条静态条目。兼容旧接口。"""
@@ -166,11 +194,9 @@ class ResultWindow(QWidget):
             show_source=self._show_source_text,
         )
         entry.set_translation(translation)
-        self._entries_layout.insertWidget(
-            self._entries_layout.count() - 1, entry
-        )
+        self._entries_layout.addWidget(entry)
         self._entries.append(entry)
-        self._adjust_height()
+        self._rebalance_entries()
 
     def show_notification(self, text: str, duration_ms: int = 5000) -> None:
         """在标题栏显示临时通知，自动消失。"""
@@ -185,7 +211,8 @@ class ResultWindow(QWidget):
         while len(self._entries) > self._max_visible_entries:
             old = self._entries.pop(0)
             old.deleteLater()
-        self._adjust_height()
+        # 窗口固定，条目自动在布局中重排
+        self._rebalance_entries()
 
     def set_show_source(self, visible: bool) -> None:
         self._show_source_text = visible
@@ -227,7 +254,8 @@ class ResultWindow(QWidget):
         if settings.get("x") is not None:
             self.move(settings["x"], settings["y"])
         if settings.get("width"):
-            self.resize(settings["width"], settings["height"])
+            # 只恢复宽度，不覆盖高度 — 高度由 FIXED_ENTRY_HEIGHT 计算得出
+            self.resize(settings["width"], self.height())
 
     def get_state(self) -> dict:
         return {
@@ -241,24 +269,85 @@ class ResultWindow(QWidget):
 
     # ─── 内部方法 ─────────────────────────────
 
-    def _adjust_height(self) -> None:
-        """根据条目数自动调整窗口高度，底边固定向上延伸。"""
+    def _rebalance_entries(self) -> None:
+        """条目未满时垂直居中，避免顶部拥挤 + 底部大片空白。
+
+        当条目数 < MAX_VISIBLE_ENTRIES 时，上边缘和下边缘等距留白；
+        条目数达到 5 条时 topMargin=0，窗口完全填满无空隙。
+        """
+        n = len(self._entries)
+        if n == 0:
+            return
+        entries_h = self._entries_widget.height()
+        content_h = n * FIXED_ENTRY_HEIGHT + (n - 1) * ENTRY_SPACING
+        extra = max(0, entries_h - content_h)
+        top_margin = extra // 2
+        bottom_margin = extra - top_margin
+        m = self._entries_layout.contentsMargins()
+        self._entries_layout.setContentsMargins(
+            m.left(), top_margin, m.right(), bottom_margin
+        )
+
+    def _animate_scroll_up(self) -> None:
+        """整体上滚动画 — 每个条目独立向上平移。
+
+        1. 最旧条目从布局移除，向上滑出被窗口上边界裁剪
+        2. 其余条目脱离布局转为自由浮动，各自独立向上平移一个条目高度
+        3. 动画完成后重新放回布局，恢复布局管理
+        """
         if not self._entries:
             return
 
-        entry_heights = sum(e.sizeHint().height() for e in self._entries)
-        spacing_total = ENTRY_SPACING * (len(self._entries) - 1) if len(self._entries) > 1 else 0
-        # 条目总高 + 按钮栏(~26px) + 布局边距
-        total = entry_heights + spacing_total + 30
+        old = self._entries.pop(0)
+        remaining = list(self._entries)
+        scroll_h = FIXED_ENTRY_HEIGHT + ENTRY_SPACING
 
-        # 至少能显示一个条目
-        total = max(MIN_ENTRY_HEIGHT + 30, total)
-        total = min(total, MAX_WINDOW_HEIGHT)
+        # 仅剩一条 → 直接渐隐删除，无滚动
+        if not remaining:
+            old.fade_out(duration_ms=100, on_finished=old.deleteLater)
+            return
 
-        old_bottom = self.geometry().bottom()
-        self.resize(self.width(), total)
-        # 底边固定不动
-        self.move(self.x(), old_bottom - total)
+        # 1. ★ 先记录所有条目的原始位置（布局尚未被破坏）
+        old_start = old.pos()
+        start_positions = {e: e.pos() for e in remaining}
+
+        # 2. 再统一从布局移除 — 一次 reflow，无中间态
+        self._entries_layout.removeWidget(old)
+        for entry in remaining:
+            self._entries_layout.removeWidget(entry)
+
+        # 3. 恢复到原始位置（removeWidget 后位置应不变，冗余设置以防万一）
+        old.move(old_start)
+        for entry, pos in start_positions.items():
+            entry.move(pos)
+
+        # ── 构建并行动画组 ──
+        group = QParallelAnimationGroup(self)
+
+        # 4a. 剩余条目各自向上平移 scroll_h
+        for entry in remaining:
+            start_pos = start_positions[entry]
+            end_pos = QPoint(start_pos.x(), start_pos.y() - scroll_h)
+            anim = QPropertyAnimation(entry, b"pos", self)
+            anim.setDuration(210)  # 减半 420→210
+            anim.setStartValue(start_pos)
+            anim.setEndValue(end_pos)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            group.addAnimation(anim)
+
+        # 4b. 隐藏旧条目（避免 pos 动画将其移到窗口透明区域外时，
+        #     不透明背景渲染为白色矩形闪烁）。剩余条目上滑即实现滚动效果。
+        old.hide()
+
+        # 5. 动画完成 → 清理旧条目 + 恢复布局管理
+        def _on_scroll_finished() -> None:
+            old.deleteLater()
+            for entry in remaining:
+                self._entries_layout.addWidget(entry)
+            self._rebalance_entries()
+
+        group.finished.connect(_on_scroll_finished)
+        group.start()
 
     def eventFilter(self, obj, event) -> bool:
         """将 _entries_widget 空白区域的鼠标事件转发给 ResultWindow。

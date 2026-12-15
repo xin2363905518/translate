@@ -107,6 +107,11 @@ class LocalTranslator(TranslationService):
         self._loaded = False
         self._load_lock = threading.Lock()
 
+    @property
+    def is_ready(self) -> bool:
+        """模型是否已加载就绪。"""
+        return self._loaded
+
     # ─── 公开接口 ─────────────────────────────
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:

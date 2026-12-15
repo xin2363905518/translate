@@ -31,6 +31,11 @@ class TranslationService(ABC):
     @abstractmethod
     def validate_credentials(self) -> bool: ...
 
+    @property
+    def is_ready(self) -> bool:
+        """翻译服务是否已就绪（在线渠道始终就绪，本地渠道需要模型加载完成）。"""
+        return True
+
     def warmup(self) -> None:
         """预热：提前加载模型等资源（可选，默认空操作）。"""
         pass

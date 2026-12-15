@@ -57,6 +57,7 @@ MAX_VISIBLE_ENTRIES = 5       # 结果窗口最多展示的条目数
 SLOT_BUFFER = 5               # 槽额外缓冲容量
 MAX_PENDING_SLOT = MAX_VISIBLE_ENTRIES + SLOT_BUFFER  # 槽最大容量
 MIN_ENTRY_HEIGHT = 48         # 每个结果条目最小高度(px)
+FIXED_ENTRY_HEIGHT = 60       # 动画模式条目固定高度(px)，确保动画幅度确定
 MAX_WINDOW_HEIGHT = 600       # 结果窗口最大高度(px)，超出显示滚动条
 ENTRY_SPACING = 6             # Toast 气泡间距
 EDGE_MARGIN = 8               # 窗口边缘拖拽缩放检测距离（高 DPI 下需要稍大）

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from utils.constants import CHANNEL_DISPLAY_NAMES, resource_path
 from ui.region_selector import RegionSelector
+from ui.spinner_widget import SpinnerWidget
 from utils.settings_manager import SettingsManager
 from translators.translator import channel_has_credentials, get_plugin_channels, is_plugin_channel
 
@@ -294,6 +295,7 @@ class MainWindow(QWidget):
         self._selector: RegionSelector | None = None
         self._result_window = None  # 由 AppController 注入
         self._drag_start = None
+        self._model_ready = True  # 本地翻译模型加载状态（默认就绪，预热期间设为 False）
         self._settings = settings
         self._channel_active = settings.get("translation.active_channel", "youdao") if settings else "youdao"
         self._channel_failed_set: set[str] = set()
@@ -375,6 +377,10 @@ class MainWindow(QWidget):
         self._start_stop_btn.setEnabled(False)
         self._start_stop_btn.clicked.connect(self._on_start_stop)
 
+        # spinner 作为按钮子 widget 绝对定位 overlay，不在布局中
+        self._spinner = SpinnerWidget(size=18, color=QColor("#555555"),
+                                      parent=self._start_stop_btn)
+
         active = self._channel_active if self._settings else "youdao"
         self._channel_label = QLabel(f"翻译渠道：{CHANNEL_DISPLAY_NAMES.get(active, active)}")
         self._channel_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -412,7 +418,12 @@ class MainWindow(QWidget):
         self._channel_switch_btn.setParent(page)
         self._channel_switch_btn.clicked.connect(self._on_channel_switch_clicked)
         QTimer.singleShot(0, self._update_switch_btn_position)
-        layout.addLayout(self._wrap_btn(self._start_stop_btn))
+        # 开始按钮行：stretch + 按钮 + stretch（spinner 作为按钮子 widget overlay）
+        start_btn_row = QHBoxLayout()
+        start_btn_row.addStretch(1)
+        start_btn_row.addWidget(self._start_stop_btn, 2)
+        start_btn_row.addStretch(1)
+        layout.addLayout(start_btn_row)
         layout.addSpacing(16)
         layout.addWidget(self._channel_label)
         layout.addWidget(self._region_info_label)
@@ -1483,8 +1494,16 @@ class MainWindow(QWidget):
         self._region_info_label.setText(
             f"区域: ({rect.x()}, {rect.y()}) {rect.width()}x{rect.height()}"
         )
-        self._start_stop_btn.setEnabled(True)
+        self._update_start_btn_state()
         self.region_selected.emit(rect)
+
+    def set_region(self, rect: QRect) -> None:
+        """从配置恢复区域（设置区域、更新标签、更新按钮状态，不发射信号避免重复保存）。"""
+        self._region = rect
+        self._region_info_label.setText(
+            f"区域: ({rect.x()}, {rect.y()}) {rect.width()}x{rect.height()}"
+        )
+        self._update_start_btn_state()
 
     def _on_selection_cancelled(self) -> None:
         self._selector = None
@@ -1506,6 +1525,20 @@ class MainWindow(QWidget):
         else:
             self._start_stop_btn.setText("开始翻译")
             self._select_btn.setEnabled(True)
+
+    def set_running_enabled(self, enabled: bool) -> None:
+        """设置开始/停止按钮是否可用（模型加载期间禁用按钮并显示加载动画）。"""
+        self._model_ready = enabled
+        if not enabled:
+            self._spinner.position_on_button(margin_right=10)
+            self._spinner.start()
+        else:
+            self._spinner.stop()
+        self._update_start_btn_state()
+
+    def _update_start_btn_state(self) -> None:
+        """根据模型就绪状态更新开始按钮可用性。"""
+        self._start_stop_btn.setEnabled(self._model_ready)
 
     @property
     def selected_region(self) -> QRect | None:

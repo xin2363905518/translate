@@ -1,8 +1,14 @@
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QGraphicsOpacityEffect,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
-from utils.constants import MIN_ENTRY_HEIGHT
+from utils.constants import FIXED_ENTRY_HEIGHT, MIN_ENTRY_HEIGHT
 
 _DOT_FRAMES = ["翻译中。", "翻译中。。", "翻译中。。。"]
 _DOT_INTERVAL_MS = 400
@@ -38,7 +44,8 @@ class ResultEntry(QWidget):
         self._dot_phase = 0
 
         self.setMinimumHeight(MIN_ENTRY_HEIGHT)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setFixedHeight(FIXED_ENTRY_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         # 透明背景，由 paintEvent 绘制气泡
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         self.setAutoFillBackground(False)
@@ -92,6 +99,30 @@ class ResultEntry(QWidget):
         self._opacity = opacity
         self._apply_styles()
         self.update()
+
+    def fade_in(self, duration_ms: int = 250) -> None:
+        """入场动画：从透明淡入。"""
+        effect = QGraphicsOpacityEffect(opacity=0.0)
+        self.setGraphicsEffect(effect)
+        self._fade_anim = QPropertyAnimation(effect, b"opacity", self)
+        self._fade_anim.setDuration(duration_ms)
+        self._fade_anim.setStartValue(0.0)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_anim.start()
+
+    def fade_out(self, duration_ms: int = 200, on_finished: callable = None) -> None:
+        """退场动画：淡出，完成后调 on_finished。"""
+        effect = QGraphicsOpacityEffect(opacity=1.0)
+        self.setGraphicsEffect(effect)
+        self._fade_anim = QPropertyAnimation(effect, b"opacity", self)
+        self._fade_anim.setDuration(duration_ms)
+        self._fade_anim.setStartValue(1.0)
+        self._fade_anim.setEndValue(0.0)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+        if on_finished:
+            self._fade_anim.finished.connect(on_finished)
+        self._fade_anim.start()
 
     def is_translating(self) -> bool:
         return self._loading_timer.isActive()
