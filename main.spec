@@ -1,13 +1,56 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os as _os
 
+from PyInstaller.utils.hooks import collect_all, collect_data_files
+
 _project_root = _os.path.dirname(SPEC)
+
+# 本地翻译插件（plugins/local_translator）在运行时通过 importlib 动态加载，
+# PyInstaller 无法静态发现其依赖，这里显式收集；插件缺失时不影响程序启动。
+_plugin_hiddenimports = []
+_plugin_datas = []
+_plugin_binaries = []
+
+for _pkg in (
+    "ctranslate2",
+    "tokenizers",
+    "sentencepiece",
+    "langdetect",
+    "huggingface_hub",
+    "google.protobuf",
+):
+    _datas, _binaries, _hidden = collect_all(_pkg)
+    _plugin_datas += _datas
+    _plugin_binaries += _binaries
+    _plugin_hiddenimports += _hidden
+
+# transformers 只收集 tokenizer 所需模块：NLLB tokenizer 通过 AutoTokenizer
+# 动态导入，PyTorch 模型代码不需要（可避免打包 ~500MB 的 torch）。
+_plugin_hiddenimports += [
+    "transformers",
+    "transformers.models.auto.tokenization_auto",
+    "transformers.models.auto.configuration_auto",
+    "transformers.models.auto.auto_mappings",
+    "transformers.models.nllb.tokenization_nllb",
+    "transformers.models.nllb.tokenization_nllb_fast",
+    "transformers.models.nllb.configuration_nllb",
+    "transformers.tokenization_utils",
+    "transformers.tokenization_utils_base",
+    "transformers.tokenization_utils_fast",
+    "transformers.tokenization_utils_sentencepiece",
+    "transformers.tokenization_utils_tokenizers",
+    "transformers.tokenization_python",
+    "transformers.convert_slow_tokenizer",
+    "transformers.dynamic_module_utils",
+    "transformers.utils.import_utils",
+]
+_plugin_datas += collect_data_files("transformers")
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
-    datas=[('img/app.ico', 'img')],
+    binaries=_plugin_binaries,
+    datas=[('img/app.ico', 'img')] + _plugin_datas,
     hiddenimports=[
         'PySide6.QtCore',
         'PySide6.QtGui',
@@ -16,7 +59,7 @@ a = Analysis(
         'pytesseract',
         'httpx',
         'PIL',
-    ],
+    ] + _plugin_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -53,6 +96,13 @@ a = Analysis(
         'idlelib',
         'curses',
         'venv',
+        # 本地翻译只使用 ctranslate2 + tokenizer，不打包 PyTorch
+        'torch',
+        'torchvision',
+        'torchaudio',
+        'torchgen',
+        'functorch',
+        'triton',
     ],
     noarchive=False,
 )

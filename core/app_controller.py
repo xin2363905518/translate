@@ -66,17 +66,21 @@ class AppController(QObject):
         )
         active_channel = self._settings.get("translation.active_channel", "youdao")
         try:
-            self._translator = create_translator(
+            translator = create_translator(
                 active_channel,
                 self._settings.config.get("translation", {}),
             )
-        except ValueError:
-            logger.warning("渠道 '%s' 不可用，回退到 youdao", active_channel)
+            # 插件渠道还需要本地资源就绪（如模型文件），否则回退到在线渠道
+            if is_plugin_channel(active_channel) and not translator.validate_credentials():
+                raise ValueError("插件渠道资源未就绪")
+        except ValueError as e:
+            logger.warning("渠道 '%s' 不可用（%s），回退到 youdao", active_channel, e)
             self._settings.set("translation.active_channel", "youdao")
-            self._translator = create_translator(
+            translator = create_translator(
                 "youdao",
                 self._settings.config.get("translation", {}),
             )
+        self._translator = translator
         self._cache = TranslationCache()
         self._pipeline_timer = QTimer(self)
         self._pipeline_timer.setSingleShot(True)
@@ -104,6 +108,7 @@ class AppController(QObject):
 
         self._setup_tray()
         self._connect_signals()
+        self._notify_channel_state()
         self._apply_result_window_settings()
         self._init_hotkeys()
         self._restore_region()
