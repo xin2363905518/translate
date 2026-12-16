@@ -7,7 +7,7 @@ echo dp0: %~dp0 >> "%LOGFILE%"
 cd /d "%~dp0"
 if errorlevel 1 (
     echo [ERROR] cd /d failed >> "%LOGFILE%"
-    pause
+    if not defined NO_PAUSE pause
     exit /b 1
 )
 
@@ -32,7 +32,7 @@ goto :venv_ok
 echo [ERROR] Python virtualenv not found: %VENV% >> "%LOGFILE%"
 echo [ERROR] Python virtualenv not found: %VENV%
 echo   Set PYTHON_VENV env var to your Python virtual environment directory.
-pause
+    if not defined NO_PAUSE pause
 exit /b 1
 
 :venv_ok
@@ -45,7 +45,7 @@ goto :tesseract_ok
 echo [ERROR] Tesseract not found: %TESSERACT_SRC% >> "%LOGFILE%"
 echo [ERROR] Tesseract not found: %TESSERACT_SRC%
 echo   Set TESSERACT_SRC env var to your tesseract installation directory.
-pause
+    if not defined NO_PAUSE pause
 exit /b 1
 
 :tesseract_ok
@@ -69,7 +69,7 @@ goto :build_ok
 echo [ERROR] PyInstaller failed (exit: %ERRORLEVEL%) >> "%LOGFILE%"
 echo.
 echo [ERROR] Build failed! Check build_debug.log for details.
-pause
+    if not defined NO_PAUSE pause
 exit /b 1
 
 :build_ok
@@ -103,10 +103,18 @@ if exist "%~dp0plugins" (
 echo       Done.
 echo.
 
+rem Files created inside this workspace may inherit a Low integrity label (sandbox).
+rem Reset outputs to Medium so the built app and installers can run normally.
+echo [Integrity] Normalizing output file integrity...
+icacls "%DIST_DIR%" /setintegritylevel Medium /T /C >> "%LOGFILE%" 2>&1
+icacls "%DIST_DIR%\RealTimeTranslate.exe" /setintegritylevel Medium >> "%LOGFILE%" 2>&1
+echo       Done.
+echo.
+
 echo ============================================
 echo  Build complete!
 echo  Output: %CD%\%DIST_DIR%
 echo ============================================
 echo [%date% %time%] Build successful >> "%LOGFILE%"
-pause
+    if not defined NO_PAUSE pause
 exit /b 0

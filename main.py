@@ -11,19 +11,26 @@ from PySide6.QtWidgets import QApplication
 from core.app_controller import AppController
 from utils.constants import resource_path
 from utils.logger_config import setup_logging
+from utils.single_instance import SingleInstance
 
 
 def main() -> None:
+    single_instance = SingleInstance()
+    if not single_instance.acquire():
+        return
+
     setup_logging()
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(resource_path("img/app.ico")))
     app.setApplicationName("RealTimeTranslate")
     app.setApplicationVersion("1.0.0")
 
-    controller = AppController()
+    controller = AppController(single_instance=single_instance)
     controller.show()
 
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    single_instance.close()
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

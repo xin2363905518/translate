@@ -30,6 +30,7 @@ from utils.constants import (
 )
 from utils.hotkey_manager import HotkeyManager
 from utils.settings_manager import SettingsManager
+from utils.single_instance import SingleInstance
 from utils.text_utils import is_empty_or_noise, levenshtein_similarity
 
 logger = logging.getLogger(__name__)
@@ -48,8 +49,14 @@ class SlotEntry:
 
 
 class AppController(QObject):
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        parent: QObject | None = None,
+        single_instance: SingleInstance | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._single_instance = single_instance
+        self._single_instance_timer: QTimer | None = None
 
         self._settings = SettingsManager(self)
         self._main_window = MainWindow(settings=self._settings)
@@ -85,6 +92,11 @@ class AppController(QObject):
         self._pipeline_timer = QTimer(self)
         self._pipeline_timer.setSingleShot(True)
         self._pipeline_timer.timeout.connect(self._on_pipeline_tick)
+
+        if self._single_instance is not None:
+            self._single_instance_timer = QTimer(self)
+            self._single_instance_timer.timeout.connect(self._on_single_instance_request)
+            self._single_instance_timer.start(200)
 
         self._selected_region: QRect | None = None
         self._is_running = False
@@ -126,7 +138,7 @@ class AppController(QObject):
 
         tray_menu = QMenu()
         show_action = QAction("显示主窗口", self)
-        show_action.triggered.connect(self._main_window.show)
+        show_action.triggered.connect(self._main_window.show_and_activate)
         tray_menu.addAction(show_action)
 
         self._tray_start_action = QAction("开始翻译", self)
@@ -169,11 +181,17 @@ class AppController(QObject):
     def show(self) -> None:
         self._main_window.show()
 
+    def _on_single_instance_request(self) -> None:
+        """处理重复启动请求，恢复并激活已有主窗口。"""
+        if self._single_instance is None:
+            return
+        if self._single_instance.take_show_request():
+            logger.info("检测到重复启动，恢复主窗口")
+            self._main_window.show_and_activate()
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self._main_window.show()
-            self._main_window.raise_()
-            self._main_window.activateWindow()
+            self._main_window.show_and_activate()
 
     def _restore_region(self) -> None:
         """从配置恢复上次选择的区域。"""
@@ -753,9 +771,7 @@ class AppController(QObject):
     def _on_hotkey_select_region(self) -> None:
         if self._is_running:
             return
-        self._main_window.show()
-        self._main_window.raise_()
-        self._main_window.activateWindow()
+        self._main_window.show_and_activate()
         self._main_window.trigger_select_region()
 
     def _on_hotkey_start_stop(self) -> None:

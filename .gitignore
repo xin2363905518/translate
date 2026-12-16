@@ -6,6 +6,7 @@ __pycache__/
 # PyInstaller 构建输出
 build/
 dist_pkg/
+dist_installer/
 
 # 归档/旧文件
 archived/
@@ -20,7 +21,7 @@ archived/
 # 构建调试日志
 build_debug.log
 
-# 插件模型文件（体积过大，通过独立 zip 分发）
+# 插件模型文件（体积过大，通过独立模型安装包分发）
 plugins/*/model/
 
 # 系统文件

@@ -1,4 +1,5 @@
 import os as _os
+import sys
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
@@ -20,11 +21,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from utils.constants import CHANNEL_DISPLAY_NAMES, resource_path
+from utils.constants import CHANNEL_DISPLAY_NAMES, PLUGINS_DIR, resource_path
 from ui.region_selector import RegionSelector
 from ui.spinner_widget import SpinnerWidget
 from utils.settings_manager import SettingsManager
-from translators.translator import channel_has_credentials, get_plugin_channels, is_plugin_channel
+from translators.translator import (
+    channel_has_credentials,
+    create_translator,
+    get_plugin_channels,
+    is_plugin_channel,
+)
 
 CORNER_RADIUS = 8
 SHADOW = 4
@@ -705,7 +711,9 @@ class MainWindow(QWidget):
 
         pi_btn_row = QHBoxLayout()
         pi_btn_row.setSpacing(8)
-        self._plugin_download_btn = QPushButton("下载模型")
+        self._plugin_download_btn = QPushButton(
+            "获取模型" if getattr(sys, "frozen", False) else "下载模型"
+        )
         self._plugin_download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._plugin_download_btn.setStyleSheet(f"""
             QPushButton {{ background: white; border: 1px solid {COLOR_BTN_BORDER};
@@ -1102,6 +1110,26 @@ class MainWindow(QWidget):
     def _on_close(self) -> None:
         self.hide()
 
+    def show_and_activate(self) -> None:
+        """恢复最小化或被隐藏的主窗口，并尝试将其激活。"""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+                user32.SetForegroundWindow.restype = wintypes.BOOL
+                user32.SetForegroundWindow(int(self.winId()))
+            except Exception:
+                pass
+
     def _on_open_settings(self) -> None:
         self._stack.setCurrentIndex(1)
         self._title_bar._title_label.setText("设置")
@@ -1161,6 +1189,17 @@ class MainWindow(QWidget):
         self._channel_failed_set = failed
         self._channel_label.setText(f"翻译渠道：{CHANNEL_DISPLAY_NAMES.get(active, active)}")
 
+    def _plugin_channel_available(self, channel: str) -> bool:
+        """判断插件渠道是否可用（本地翻译要求模型已安装）。"""
+        try:
+            translator = create_translator(
+                channel,
+                self._settings.config.get("translation", {}) if self._settings else {},
+            )
+            return translator.validate_credentials()
+        except Exception:
+            return False
+
     def _on_channel_switch_clicked(self) -> None:
         """弹出渠道切换下拉菜单。"""
         menu = QMenu(self)
@@ -1191,8 +1230,10 @@ class MainWindow(QWidget):
                 action = menu.addAction(f"   {label}")
                 action.triggered.connect(lambda checked, cn=ch_name: self._on_switch_channel(cn))
 
-        # 插件渠道（始终显示，不检查 API 凭证）
+        # 插件渠道：仅在引擎资源就绪（例如本地模型已安装）时显示；设置页仍保留全部插件渠道
         for ch_name, plugin in get_plugin_channels().items():
+            if not self._plugin_channel_available(ch_name):
+                continue
             display = plugin["info"].get("display_name", ch_name)
             is_current = (ch_name == self._channel_active)
             if is_current:
@@ -1291,14 +1332,25 @@ class MainWindow(QWidget):
         self._test_result_label.clear()
 
     def _on_download_model(self) -> None:
-        """打开下载脚本路径 / 复制下载命令到剪贴板。"""
+        """开发模式运行下载脚本；安装版提示使用独立的本地翻译模型安装包。"""
+        if getattr(sys, "frozen", False):
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(
+                self,
+                "获取本地翻译模型",
+                "本地翻译模型由独立的安装包提供。\n\n"
+                "请运行 RealTimeTranslate 本地翻译模型安装包，"
+                "安装完成后点击「检查模型」。",
+            )
+            return
+
         import subprocess
         try:
-            script_dir = resource_path("plugins/local_translator")
+            script_dir = _os.path.join(PLUGINS_DIR, "local_translator")
             script_path = _os.path.join(script_dir, "download_model.py")
             if _os.path.isfile(script_path):
                 subprocess.Popen(
-                    ["python", script_path],
+                    [sys.executable, script_path],
                     creationflags=subprocess.CREATE_NEW_CONSOLE,
                 )
                 self._test_result_label.setStyleSheet("color: #27ae60; font-size: 11px;")
