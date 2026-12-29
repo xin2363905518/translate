@@ -9,7 +9,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from core.app_controller import AppController
-from utils.constants import resource_path
+from utils.constants import APP_VERSION, resource_path
 from utils.logger_config import setup_logging
 from utils.single_instance import SingleInstance
 
@@ -21,9 +21,11 @@ def main() -> None:
 
     setup_logging()
     app = QApplication(sys.argv)
+    # 托盘应用：选择区域期间主窗口会隐藏，关闭选择器时不能因“最后一个窗口关闭”而退出
+    app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(QIcon(resource_path("img/app.ico")))
     app.setApplicationName("RealTimeTranslate")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationVersion(APP_VERSION)
 
     controller = AppController(single_instance=single_instance)
     controller.show()

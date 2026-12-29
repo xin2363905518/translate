@@ -14,7 +14,7 @@ def resource_path(relative_path: str) -> str:
 
 
 APP_NAME = "RealTimeTranslate"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 CONFIG_DIR_NAME = "TranslateTool"
 CONFIG_FILE_NAME = "config.json"
 BACKUP_FILE_NAME = "config.json.bak"
@@ -68,7 +68,7 @@ DEFAULT_CONFIG = {
         "source_lang": "auto",
         "target_lang": "zh",
         "ocr_interval_ms": 1000,
-        "ocr_languages": ["eng", "chi_sim"],
+        "ocr_languages": ["chi_sim", "eng"],
         "ocr_preprocessing": True,
         "region": {"x": None, "y": None, "width": None, "height": None},
         "minimize_to_tray_on_close": True,

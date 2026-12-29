@@ -34,7 +34,7 @@ set "APP_VERSION="
 for /f "tokens=2 delims==" %%a in ('findstr /r /c:"^APP_VERSION = " "%~dp0utils\constants.py"') do set "APP_VERSION=%%a"
 if defined APP_VERSION set "APP_VERSION=%APP_VERSION: =%"
 if defined APP_VERSION set "APP_VERSION=%APP_VERSION:"=%"
-if not defined APP_VERSION set "APP_VERSION=1.0.0"
+if not defined APP_VERSION set "APP_VERSION=1.1.0"
 
 if exist "%OUT_DIR%" (
     rmdir /s /q "%OUT_DIR%" 2>nul

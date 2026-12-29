@@ -1,8 +1,8 @@
 import logging
 
-import mss
 from PIL import Image
 from PySide6.QtCore import QRect
+from PySide6.QtGui import QImage, QScreen
 from PySide6.QtWidgets import QApplication
 
 from utils.constants import MIN_REGION_SIZE
@@ -11,15 +11,18 @@ logger = logging.getLogger(__name__)
 
 
 class ScreenCapture:
-    def __init__(self) -> None:
-        self._sct = mss.mss()
-        self._scale_cache: float | None = None
-
-    def _scale_factor(self) -> float:
-        if self._scale_cache is None:
-            screen = QApplication.primaryScreen()
-            self._scale_cache = screen.devicePixelRatio() if screen else 1.0
-        return self._scale_cache
+    @staticmethod
+    def _screen_for_rect(rect: QRect) -> QScreen | None:
+        """返回与选区相交面积最大的屏幕。"""
+        best: QScreen | None = None
+        best_area = 0
+        for screen in QApplication.screens():
+            inter = rect.intersected(screen.geometry())
+            area = inter.width() * inter.height()
+            if area > best_area:
+                best = screen
+                best_area = area
+        return best or QApplication.primaryScreen()
 
     def capture_region(self, rect: QRect) -> Image.Image | None:
         if rect is None or rect.isNull():
@@ -27,20 +30,36 @@ class ScreenCapture:
         if rect.width() < MIN_REGION_SIZE or rect.height() < MIN_REGION_SIZE:
             return None
 
-        scale = self._scale_factor()
-        monitor = {
-            "left": int(rect.x() * scale),
-            "top": int(rect.y() * scale),
-            "width": int(rect.width() * scale),
-            "height": int(rect.height() * scale),
-        }
-
-        try:
-            screenshot = self._sct.grab(monitor)
-            return Image.frombuffer("RGB", screenshot.size, screenshot.rgb, "raw", "RGB", 0, 1)
-        except (OSError, ValueError) as e:
-            logger.warning("截图失败: %s", e)
+        screen = self._screen_for_rect(rect)
+        if screen is None:
+            logger.warning("截图失败: 未找到可用屏幕")
             return None
 
-    def invalidate_scale_cache(self) -> None:
-        self._scale_cache = None
+        screen_geom = screen.geometry()
+        local = rect.intersected(screen_geom).translated(-screen_geom.topLeft())
+        if local.isNull() or local.width() < MIN_REGION_SIZE or local.height() < MIN_REGION_SIZE:
+            logger.warning("截图失败: 选区不在可用屏幕范围内")
+            return None
+
+        try:
+            # grabWindow 的坐标是屏幕局部逻辑坐标，返回的 pixmap 已按该屏幕 DPI 转成物理像素
+            pixmap = screen.grabWindow(
+                0, local.x(), local.y(), local.width(), local.height()
+            )
+            if pixmap.isNull():
+                logger.warning("截图失败: QScreen.grabWindow 返回空图像")
+                return None
+            image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+            raw = image.constBits().tobytes()
+            return Image.frombuffer(
+                "RGBA",
+                (image.width(), image.height()),
+                raw,
+                "raw",
+                "RGBA",
+                image.bytesPerLine(),
+                1,
+            ).convert("RGB")
+        except (RuntimeError, OSError, ValueError) as e:
+            logger.warning("截图失败: %s", e)
+            return None

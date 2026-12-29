@@ -1,8 +1,11 @@
 import logging
 import os as _os
 import sys
+import tempfile
+import threading
+from pathlib import Path
 
-from utils.constants import _PROJECT_ROOT
+from utils.constants import CONFIG_DIR_NAME, _PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
 
@@ -11,12 +14,176 @@ logger = logging.getLogger(__name__)
 # 延迟到首次 OCR 时才加载，让应用秒开。
 _pytesseract = None
 
+_ocr_temp_dir: Path | None = None
+_ocr_temp_lock = threading.Lock()
+
+MIN_WORD_CONFIDENCE = 15
+
+_CJK_PUNCT = set("，。、；：！？（）【】《》〈〉「」『』“”‘’…—～·〃々〆〇")
+_NO_SPACE_BEFORE = set(",.;:!?%)]}>") | _CJK_PUNCT
+_NO_SPACE_AFTER = set("([{<") | set("（【《〈「『“‘")
+
+
+def _is_cjk(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or code == 0x3007
+    )
+
+
+def _needs_space(prev: str, cur: str) -> bool:
+    a, b = prev[-1], cur[0]
+    if b in _NO_SPACE_BEFORE or a in _NO_SPACE_AFTER:
+        return False
+    if _is_cjk(a) and _is_cjk(b):
+        return False
+    if _is_cjk(a) and b in _CJK_PUNCT:
+        return False
+    if a in _CJK_PUNCT or b in _CJK_PUNCT:
+        return False
+    return True
+
+
+def _join_tokens(tokens: list[str]) -> str:
+    """拼接一行内的 OCR token：中文之间不加空格，中英文之间保留空格。"""
+    text = ""
+    for token in tokens:
+        token = token.strip()
+        if not token:
+            continue
+        if text and _needs_space(text, token):
+            text += " "
+        text += token
+    return text
+
+
+def _build_ocr_blocks(data: dict) -> tuple[str, list[dict]]:
+    """把 image_to_data 的 TSV 结果重组为按行整理的段落块。"""
+    lines: dict[tuple[int, int, int], dict] = {}
+    for i in range(len(data["text"])):
+        word = str(data["text"][i]).strip()
+        if not word:
+            continue
+        try:
+            conf = int(float(data["conf"][i]))
+        except (TypeError, ValueError):
+            conf = 0
+        if conf < MIN_WORD_CONFIDENCE:
+            continue
+        key = (
+            int(data["block_num"][i]),
+            int(data["par_num"][i]),
+            int(data["line_num"][i]),
+        )
+        left = int(data["left"][i])
+        top = int(data["top"][i])
+        entry = lines.get(key)
+        if entry is None:
+            lines[key] = {"tokens": [(left, word)], "top": top, "left": left}
+        else:
+            entry["tokens"].append((left, word))
+            entry["top"] = min(entry["top"], top)
+            entry["left"] = min(entry["left"], left)
+
+    paragraphs: dict[tuple[int, int], dict] = {}
+    for (bnum, pnum, _lnum), line in sorted(lines.items()):
+        line_tokens = [w for _, w in sorted(line["tokens"], key=lambda item: item[0])]
+        line_text = _join_tokens(line_tokens).strip()
+        if not line_text:
+            continue
+        pkey = (bnum, pnum)
+        para = paragraphs.get(pkey)
+        if para is None:
+            paragraphs[pkey] = {
+                "lines": [line_text],
+                "top": line["top"],
+                "left": line["left"],
+            }
+        else:
+            para["lines"].append(line_text)
+            para["top"] = min(para["top"], line["top"])
+            para["left"] = min(para["left"], line["left"])
+
+    ordered: list[tuple[int, int, str]] = []
+    for para in paragraphs.values():
+        text = "\n".join(para["lines"]).strip()
+        if text:
+            ordered.append((para["top"], para["left"], text))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    blocks = [{"text": text, "y": top} for top, _left, text in ordered]
+
+    full_text = "\n".join(block["text"] for block in blocks)
+    full_text = full_text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines = [line.strip() for line in full_text.split("\n")]
+    cleaned_lines = [line for line in cleaned_lines if line]
+    return "\n".join(cleaned_lines), blocks
+
+
+def _probe_writable_dir(path: Path) -> bool:
+    """测试目录能否创建并写入临时文件。"""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(prefix="ocr_probe_", dir=path, delete=True):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def _prepare_ocr_temp_dir() -> Path:
+    """准备 OCR 临时目录并应用到 tempfile。
+
+    打包模式使用每用户可写的 %LOCALAPPDATA%\\TranslateTool\\temp，
+    开发模式使用项目根目录下的 temp；首选目录不可写时回退到系统临时目录。
+    """
+    global _ocr_temp_dir
+    if _ocr_temp_dir is not None:
+        return _ocr_temp_dir
+
+    with _ocr_temp_lock:
+        if _ocr_temp_dir is not None:
+            return _ocr_temp_dir
+
+        if getattr(sys, "frozen", False):
+            local_app_data = _os.environ.get("LOCALAPPDATA") or str(
+                Path.home() / "AppData" / "Local"
+            )
+            preferred = Path(local_app_data) / CONFIG_DIR_NAME / "temp"
+        else:
+            preferred = Path(_PROJECT_ROOT) / "temp"
+
+        fallback = Path(tempfile.gettempdir())
+        candidates = [preferred]
+        if fallback != preferred:
+            candidates.append(fallback)
+
+        for candidate in candidates:
+            if _probe_writable_dir(candidate):
+                tempfile.tempdir = str(candidate)
+                _ocr_temp_dir = candidate
+                if candidate != preferred:
+                    logger.warning(
+                        "OCR 临时目录不可写，使用回退目录: %s（首选: %s）",
+                        candidate, preferred,
+                    )
+                else:
+                    logger.debug("OCR 临时目录: %s", candidate)
+                return candidate
+
+        raise RuntimeError(
+            f"OCR 临时目录不可用，请检查写权限: {preferred}"
+        )
+
 
 def _get_pytesseract():
     """延迟导入并配置 pytesseract，仅首次调用时加载。"""
     global _pytesseract
     if _pytesseract is None:
         import pytesseract
+        _prepare_ocr_temp_dir()
         if getattr(sys, "frozen", False):
             base = _os.path.dirname(sys.executable)
             pytesseract.pytesseract.tesseract_cmd = _os.path.join(
@@ -77,7 +244,7 @@ def _warm_tesseract_version_cache(tesseract_cmd: str) -> None:
 class OcrEngine:
     def __init__(
         self,
-        lang: str = "eng+chi_sim",
+        lang: str = "chi_sim+eng",
         psm: int = 3,
         oem: int = 1,
         enable_preprocessing: bool = True,
@@ -88,52 +255,38 @@ class OcrEngine:
         self.enable_preprocessing = enable_preprocessing
 
     def _preprocess(self, image) -> object:
-        """预处理管线：灰度 → 对比度 → 锐化 → 去噪 → 放大 → 二值化"""
-        from PIL import Image, ImageFilter, ImageOps
+        """轻量预处理：灰度 → 自动对比度 → 暗底反色 → 放大。"""
+        from PIL import Image, ImageOps
 
-        # 1. 灰度化
         image = ImageOps.grayscale(image)
-        # 2. 自动对比度 —— 拉伸直方图，增强明暗对比
-        image = ImageOps.autocontrast(image)
-        # 3. 锐化 —— 增强文字边缘，让字符轮廓更清晰
-        image = image.filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
-        # 4. 中值滤波去噪 —— 去除椒盐噪点，同时抚平锐化产生的过锐颗粒
-        image = image.filter(ImageFilter.MedianFilter(size=3))
-        # 5. 小图放大 —— Tesseract 在字符高度 30px+ 时效果最佳
-        min_dim = min(image.size)
-        if min_dim < 300 and min_dim > 0:
-            scale = min(3.0, 300.0 / min_dim)
-            new_size = (int(image.width * scale), int(image.height * scale))
-            image = image.resize(new_size, Image.Resampling.LANCZOS)
-        # 6. Otsu 二值化 —— 自动阈值转纯黑白，LSTM 引擎在二值图上识别率最高
-        image = self._otsu_binarize(image)
-        return image
+        image = ImageOps.autocontrast(image, cutoff=1)
 
-    @staticmethod
-    def _otsu_binarize(image) -> object:
-        """Otsu 算法：遍历 256 级灰度，找到使类间方差最大的阈值，将图像转为纯黑白。"""
+        # 暗色界面（白字深底）转成浅底深字，Tesseract 识别更稳定
         hist = image.histogram()
         total = sum(hist)
-        sum_all = sum(i * h for i, h in enumerate(hist))
-        sum_b = 0
-        w_b = 0
-        max_variance = 0
-        best_threshold = 128
-        for t in range(256):
-            w_b += hist[t]
-            if w_b == 0:
-                continue
-            w_f = total - w_b
-            if w_f == 0:
-                break
-            sum_b += t * hist[t]
-            mean_b = sum_b / w_b
-            mean_f = (sum_all - sum_b) / w_f
-            variance = w_b * w_f * (mean_b - mean_f) ** 2
-            if variance > max_variance:
-                max_variance = variance
-                best_threshold = t
-        return image.point(lambda x: 255 if x > best_threshold else 0)
+        if total:
+            acc = 0
+            median = 128
+            for value, count in enumerate(hist):
+                acc += count
+                if acc * 2 >= total:
+                    median = value
+                    break
+            if median < 120:
+                image = ImageOps.invert(image)
+
+        # 屏幕文字通常较小：小选区放大 3 倍，其余放大 2 倍，并限制总尺寸
+        width, height = image.size
+        scale = 3.0 if min(width, height) < 150 else 2.0
+        max_dim = max(width, height)
+        if max_dim * scale > 3200:
+            scale = max(1.0, 3200.0 / max_dim)
+        if scale > 1.0:
+            image = image.resize(
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        return image
 
     def recognize(self, image: object) -> str:
         """OCR 识别，返回完整文本（兼容旧接口）。"""
@@ -165,46 +318,16 @@ class OcrEngine:
         except pytesseract.TesseractError as e:
             logger.error("OCR 识别失败: %s", e)
             return "", []
+        except OSError as e:
+            temp_dir = _prepare_ocr_temp_dir()
+            logger.error("OCR 临时文件读写失败（临时目录: %s）: %s", temp_dir, e)
+            raise RuntimeError(
+                f"OCR 临时文件读写失败（临时目录: {temp_dir}）: {e}"
+            ) from e
 
-        # 按 block_num 分组，记录每块的文字和最小 Y 坐标
-        blocks_map: dict[int, dict] = {}
-        for i in range(len(data["text"])):
-            word = data["text"][i].strip()
-            if not word:
-                continue
-            conf = data["conf"][i]
-            if isinstance(conf, str):
-                conf = int(conf) if conf != "-1" else 0
-            if conf < 30:
-                continue
-
-            bnum = data["block_num"][i]
-            y = data["top"][i]
-            entry = blocks_map.get(bnum)
-            if entry is None:
-                blocks_map[bnum] = {"text_parts": [word], "y": y}
-            else:
-                entry["text_parts"].append(word)
-                if y < entry["y"]:
-                    entry["y"] = y
-
-        # 构建按 Y 排序的块列表
-        blocks: list[dict] = []
-        for info in blocks_map.values():
-            text = " ".join(info["text_parts"]).strip()
-            if text:
-                blocks.append({"text": text, "y": info["y"]})
-        blocks.sort(key=lambda b: b["y"])
-
-        # 完整文本（用于相似度去重）
-        full_text = "\n".join(b["text"] for b in blocks)
-
-        # 清理空白行
-        full_text = full_text.replace("\r\n", "\n").replace("\r", "\n")
-        lines = [line.strip() for line in full_text.split("\n")]
-        lines = [line for line in lines if line]
+        full_text, blocks = _build_ocr_blocks(data)
 
         if full_text:
             logger.debug("[DEBUG-ocr] 识别结果: text=%.150s, blocks=%d", full_text[:150], len(blocks))
 
-        return "\n".join(lines), blocks
+        return full_text, blocks

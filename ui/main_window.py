@@ -2,8 +2,9 @@ import os as _os
 import sys
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFormLayout,
@@ -298,7 +299,8 @@ class MainWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         self._region: QRect | None = None
-        self._selector: RegionSelector | None = None
+        self._selectors: list[RegionSelector] = []
+        self._pre_select_state: tuple[bool, bool] | None = None
         self._result_window = None  # 由 AppController 注入
         self._drag_start = None
         self._model_ready = True  # 本地翻译模型加载状态（默认就绪，预热期间设为 False）
@@ -1522,26 +1524,81 @@ class MainWindow(QWidget):
         """公开方法：触发区域选择（供热键回调使用）。"""
         if self._start_stop_btn.text() == "停止翻译":
             return  # 翻译运行中不允许重新选择区域
+        if self._selectors:
+            return  # 选择进行中，忽略重复触发
         self._on_select_region()
 
     def _on_select_region(self) -> None:
+        if self._selectors:
+            return
+        self._pre_select_state = (self.isVisible(), self.isMinimized())
+        self._selectors = []
         try:
-            self._selector = RegionSelector()
-            self._selector.region_selected.connect(self._on_region_selected)
-            self._selector.selection_cancelled.connect(self._on_selection_cancelled)
-            self._selector.show()
-            self._selector.raise_()
-            self._selector.activateWindow()
-            self._selector.setFocus()
+            for screen in QApplication.screens():
+                selector = RegionSelector(screen)
+                selector.region_selected.connect(self._on_region_selected)
+                selector.selection_cancelled.connect(self._on_selection_cancelled)
+                self._selectors.append(selector)
+            # 选择器创建完成后再隐藏主窗口，避免创建失败时主窗口消失
+            if self.isVisible():
+                self.hide()
+            for selector in self._selectors:
+                selector.show()
+                selector.raise_()
+
+            # 将焦点交给鼠标所在屏幕的选择器，便于直接使用 Esc / Enter
+            focus_screen = (
+                QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+            )
+            target = None
+            if focus_screen is not None:
+                for selector in self._selectors:
+                    if selector.geometry() == focus_screen.geometry():
+                        target = selector
+                        break
+            if target is None and self._selectors:
+                target = self._selectors[0]
+            if target is not None:
+                target.activateWindow()
+                target.setFocus()
         except Exception:
             import logging
             import traceback
             logging.getLogger(__name__).error(
                 "RegionSelector 创建失败:\n%s", traceback.format_exc()
             )
+            self._close_selectors()
+            self._restore_after_selection(confirmed=False)
+
+    def _restore_after_selection(self, confirmed: bool) -> None:
+        """恢复主窗口：确认后总是显示；取消时恢复选择前的显示/最小化状态。"""
+        visible, minimized = self._pre_select_state or (True, False)
+        self._pre_select_state = None
+        if confirmed:
+            self.show_and_activate()
+        elif visible:
+            if minimized:
+                self.showMinimized()
+            else:
+                self.show_and_activate()
+
+    def _close_selectors(self) -> None:
+        selectors = self._selectors
+        self._selectors = []
+        for selector in selectors:
+            try:
+                selector.region_selected.disconnect(self._on_region_selected)
+                selector.selection_cancelled.disconnect(self._on_selection_cancelled)
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                selector.close()
+            except RuntimeError:
+                pass
 
     def _on_region_selected(self, rect: QRect) -> None:
-        self._selector = None
+        self._restore_after_selection(confirmed=True)
+        self._close_selectors()
         self._region = rect
         self._region_info_label.setText(
             f"区域: ({rect.x()}, {rect.y()}) {rect.width()}x{rect.height()}"
@@ -1558,7 +1615,8 @@ class MainWindow(QWidget):
         self._update_start_btn_state()
 
     def _on_selection_cancelled(self) -> None:
-        self._selector = None
+        self._restore_after_selection(confirmed=False)
+        self._close_selectors()
 
     def _on_start_stop(self) -> None:
         if self._start_stop_btn.text() == "开始翻译":

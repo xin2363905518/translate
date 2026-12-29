@@ -1,4 +1,4 @@
-﻿; RealTimeTranslate 本地翻译模型安装包（可选组件）
+; RealTimeTranslate 本地翻译模型安装包（可选组件）
 ; 需要 Inno Setup 6.7+（ISCC.exe）。
 ;
 ; 把 NLLB 模型安装到已安装的 RealTimeTranslate 的 plugins\local_translator\model。
@@ -7,7 +7,7 @@
 ; 卸载主程序时会由其卸载脚本清理模型目录。
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 #define MainAppName "RealTimeTranslate"

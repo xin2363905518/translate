@@ -21,6 +21,9 @@ archived/
 # 构建调试日志
 build_debug.log
 
+# 运行期临时文件（OCR 等）
+temp/
+
 # 插件模型文件（体积过大，通过独立模型安装包分发）
 plugins/*/model/
 

@@ -68,7 +68,7 @@ class AppController(QObject):
         self._region_overlay = RegionOverlay()
         self._capture = ScreenCapture()
         self._ocr_engine = OcrEngine(
-            lang="+".join(self._settings.get("general.ocr_languages", ["eng", "chi_sim"])),
+            lang="+".join(self._settings.get("general.ocr_languages", ["chi_sim", "eng"])),
             enable_preprocessing=self._settings.get("general.ocr_preprocessing", True),
         )
         active_channel = self._settings.get("translation.active_channel", "youdao")
@@ -101,6 +101,7 @@ class AppController(QObject):
         self._selected_region: QRect | None = None
         self._is_running = False
         self._consecutive_errors = 0
+        self._ocr_error_count = 0
         self._current_worker: TranslationWorker | None = None
         self._pipeline_worker: PipelineWorker | None = None
         self._failed_channels: set[str] = set()
@@ -211,7 +212,6 @@ class AppController(QObject):
             "width": rect.width(), "height": rect.height(),
         })
         self._settings.save()
-        self._main_window.show()
 
     # ─── 流水线启停 ────────────────────────────
 
@@ -259,6 +259,7 @@ class AppController(QObject):
 
         self._is_running = True
         self._consecutive_errors = 0
+        self._ocr_error_count = 0
         self._channel_error_count = 0
         self._failed_channels.clear()
         self._notify_channel_state()
@@ -283,6 +284,7 @@ class AppController(QObject):
         self._is_running = False
         self._pipeline_timer.stop()
         self._consuming = False
+        self._ocr_error_count = 0
 
         # 清理翻译 worker
         if self._current_worker is not None:
@@ -361,6 +363,8 @@ class AppController(QObject):
     def _on_ocr_done(self, text: str) -> None:
         if not self._is_running:
             return
+
+        self._ocr_error_count = 0
 
         if is_empty_or_noise(text):
             self._schedule_next_tick()
@@ -460,7 +464,21 @@ class AppController(QObject):
         self._try_consume_slot()
 
     def _on_ocr_error(self, error_msg: str) -> None:
-        logger.warning("OCR 失败: %s", error_msg)
+        self._ocr_error_count += 1
+        if self._ocr_error_count == 1:
+            logger.warning("OCR 失败: %s", error_msg)
+            self._result_window.show_notification("⚠ OCR 失败，详情见日志")
+            message = f"OCR 失败：{error_msg}"
+            if len(message) > 200:
+                message = message[:197] + "..."
+            self._tray_icon.showMessage(
+                "RealTimeTranslate",
+                message,
+                QSystemTrayIcon.MessageIcon.Warning,
+                5000,
+            )
+        else:
+            logger.debug("OCR 连续失败 (第%d次): %s", self._ocr_error_count, error_msg)
         self._schedule_next_tick()
 
     # ─── 翻译消费循环（消费者）───────────────────
@@ -646,6 +664,12 @@ class AppController(QObject):
                 min(MAX_CAPTURE_INTERVAL_MS,
                     self._settings.get("general.ocr_interval_ms", 1000)),
             )
+            if self._ocr_error_count > 0:
+                # OCR 连续失败时指数退避，避免高频重试刷日志
+                interval = min(
+                    MAX_CAPTURE_INTERVAL_MS,
+                    interval * (2 ** min(self._ocr_error_count, 3)),
+                )
             self._pipeline_timer.start(interval)
 
     # ─── 配置变更 ─────────────────────────────
@@ -771,7 +795,6 @@ class AppController(QObject):
     def _on_hotkey_select_region(self) -> None:
         if self._is_running:
             return
-        self._main_window.show_and_activate()
         self._main_window.trigger_select_region()
 
     def _on_hotkey_start_stop(self) -> None:
@@ -784,13 +807,12 @@ class AppController(QObject):
         self._settings.save()
         self._apply_result_window_settings()
         self._ocr_engine.lang = "+".join(
-            self._settings.get("general.ocr_languages", ["eng", "chi_sim"])
+            self._settings.get("general.ocr_languages", ["chi_sim", "eng"])
         )
         self._ocr_engine.enable_preprocessing = self._settings.get(
             "general.ocr_preprocessing", True
         )
         self._cache.clear()
-        self._capture.invalidate_scale_cache()
 
     def cleanup(self) -> None:
         self._stop_pipeline()

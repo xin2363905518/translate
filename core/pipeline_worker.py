@@ -30,5 +30,5 @@ class PipelineWorker(QThread):
             self._blocks = blocks
             self.ocr_done.emit(text)
         except Exception as e:
-            logger.warning("OCR 工作线程异常: %s", e)
+            logger.debug("OCR 工作线程异常: %s", e)
             self.ocr_error.emit(str(e))

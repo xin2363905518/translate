@@ -1,4 +1,4 @@
-﻿; RealTimeTranslate 主安装包（不含本地翻译模型）
+; RealTimeTranslate 主安装包（不含本地翻译模型）
 ; 需要 Inno Setup 6.7+（ISCC.exe）。
 ; 版本号由 build_installer.bat 通过 /DAppVersion="x.y.z" 传入。
 ;
@@ -7,7 +7,7 @@
 ; 主安装包只安装程序本体，本地翻译模型由 RealTimeTranslateModel.iss 单独打包。
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 #define AppName "RealTimeTranslate"
