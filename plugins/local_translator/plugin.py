@@ -246,10 +246,8 @@ class LocalTranslator(TranslationService):
         """执行 ctranslate2 推理。"""
         # Tokenize（设置源语言标签）
         self._tokenizer.src_lang = src_flores
-        encoded = self._tokenizer(
-            text, return_tensors="pt", truncation=True, max_length=512,
-        )
-        input_ids = encoded.input_ids[0].tolist()
+        encoded = self._tokenizer(text, truncation=True, max_length=512)
+        input_ids = encoded["input_ids"]
         source_tokens = self._tokenizer.convert_ids_to_tokens(input_ids)
 
         # 目标语言前缀
